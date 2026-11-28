@@ -26,10 +26,6 @@ pub struct BlockDecoder {
     /// straight to their per-tier monomorph, so the only thing left on the
     /// hot path is the dispatch branch itself.
     kernel: CpuKernelTag,
-    /// Whether raw blocks copy under `RawBlockAvx2Kernel`: the AVX2 tier on
-    /// an AMD CPU (`detect_raw_copy_by_avx2`), answered with the kernel.
-    #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
-    raw_copy_by_avx2: bool,
 }
 
 enum DecoderState {
@@ -144,7 +140,9 @@ pub fn new() -> BlockDecoder {
 }
 
 /// Whether a raw block copies under `RawBlockAvx2Kernel` with `kernel`: the
-/// AVX2 tier on a CPU `detect_raw_copy_by_avx2` picks.
+/// AVX2 tier on a CPU `detect_raw_copy_by_avx2` picks. Asked per raw block, a
+/// cached answer beside a copy of kilobytes, so that frames without raw blocks
+/// carry nothing of it.
 #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
 pub(crate) fn raw_copy_by_avx2(kernel: CpuKernelTag) -> bool {
     kernel == CpuKernelTag::Avx2 && crate::cpu_kernel::detect_raw_copy_by_avx2()
@@ -158,8 +156,6 @@ pub(crate) fn with_kernel(kernel: CpuKernelTag) -> BlockDecoder {
         internal_state: DecoderState::ReadyToDecodeNextHeader,
         header_buffer: [0u8; 3],
         kernel,
-        #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
-        raw_copy_by_avx2: raw_copy_by_avx2(kernel),
     }
 }
 
@@ -249,7 +245,7 @@ impl BlockDecoder {
                 // AVX2 tier on AMD copies a block itself rather than through
                 // libc (`RawBlockAvx2Kernel`).
                 #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
-                let pushed = if self.raw_copy_by_avx2 {
+                let pushed = if raw_copy_by_avx2(self.kernel) {
                     parts
                         .buffer
                         .try_push::<crate::cpu_kernel::RawBlockAvx2Kernel>(payload)

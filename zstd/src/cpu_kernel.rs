@@ -1148,7 +1148,7 @@ pub(crate) fn detect_far_copy_by_string_moves() -> bool {
 
 /// Whether a raw block's copy on 32-bit x86 under the AVX2 tier goes by
 /// [`RawBlockAvx2Kernel`] rather than the baseline copies and libc: on AMD.
-/// Answered when a decoder is built and kept in it, as the far-copy choice is.
+/// Answered once and cached; a raw block asks it, frames without one never do.
 ///
 /// Same-host A/B on hosted runners, i686 dashboard shard, our decode time with
 /// the kernel against without: small-10k-random -18..-21% and small-1k-random
