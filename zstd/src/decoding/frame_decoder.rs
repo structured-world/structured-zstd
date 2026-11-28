@@ -301,12 +301,12 @@ impl FrameKey {
 }
 
 /// A raw block's payload into `output`, of the same length: upstream's one
-/// `memmove` (`ZSTD_copyRawBlock`), except on 32-bit x86 under the AVX2 tier,
-/// which copies a block faster itself (`CpuKernel::copy_bulk`).
+/// `memmove` (`ZSTD_copyRawBlock`), except on 32-bit x86 under the AVX2 tier
+/// on AMD, which copies a block faster itself (`RawBlockAvx2Kernel`).
 #[inline(always)]
 fn copy_raw_block(output: &mut [u8], payload: &[u8], kernel: crate::cpu_kernel::CpuKernelTag) {
     #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
-    if kernel == crate::cpu_kernel::CpuKernelTag::Avx2 && payload.len() >= 33 {
+    if payload.len() >= 33 && crate::decoding::block_decoder::raw_copy_by_avx2(kernel) {
         use crate::cpu_kernel::CpuKernel;
         debug_assert_eq!(output.len(), payload.len());
         // SAFETY: the tier was confirmed by detection; both slices hold

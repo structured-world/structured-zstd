@@ -26,6 +26,10 @@ pub struct BlockDecoder {
     /// straight to their per-tier monomorph, so the only thing left on the
     /// hot path is the dispatch branch itself.
     kernel: CpuKernelTag,
+    /// Whether raw blocks copy under `RawBlockAvx2Kernel`: the AVX2 tier on
+    /// an AMD CPU (`detect_raw_copy_by_avx2`), answered with the kernel.
+    #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+    raw_copy_by_avx2: bool,
 }
 
 enum DecoderState {
@@ -139,6 +143,13 @@ pub fn new() -> BlockDecoder {
     with_kernel(detect_cpu_kernel())
 }
 
+/// Whether a raw block copies under `RawBlockAvx2Kernel` with `kernel`: the
+/// AVX2 tier on a CPU `detect_raw_copy_by_avx2` picks.
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+pub(crate) fn raw_copy_by_avx2(kernel: CpuKernelTag) -> bool {
+    kernel == CpuKernelTag::Avx2 && crate::cpu_kernel::detect_raw_copy_by_avx2()
+}
+
 /// Create a new [BlockDecoder] over a kernel the caller already resolved. A
 /// decoder that builds one per call (a chunked decode does) detects once and
 /// passes the tag here, rather than reading the detection cache every time.
@@ -147,6 +158,8 @@ pub(crate) fn with_kernel(kernel: CpuKernelTag) -> BlockDecoder {
         internal_state: DecoderState::ReadyToDecodeNextHeader,
         header_buffer: [0u8; 3],
         kernel,
+        #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+        raw_copy_by_avx2: raw_copy_by_avx2(kernel),
     }
 }
 
@@ -233,10 +246,10 @@ impl BlockDecoder {
                 block_fits_the_maximum(header, parts.buffer.block_maximum())?;
                 // One copy per block, under the kernel a literals-only block
                 // takes: the scalar tier stays portable. On 32-bit x86 the
-                // AVX2 tier copies a block itself rather than through libc
-                // (`RawBlockAvx2Kernel`).
+                // AVX2 tier on AMD copies a block itself rather than through
+                // libc (`RawBlockAvx2Kernel`).
                 #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
-                let pushed = if self.kernel == CpuKernelTag::Avx2 {
+                let pushed = if self.raw_copy_by_avx2 {
                     parts
                         .buffer
                         .try_push::<crate::cpu_kernel::RawBlockAvx2Kernel>(payload)

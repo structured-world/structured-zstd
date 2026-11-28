@@ -647,7 +647,8 @@ impl CpuKernel for Avx2Kernel {
 /// 16 KiB itself. 32-bit glibc's `memcpy` runs in SSE2/SSSE3 bodies: a 10 KiB
 /// copy took 1.2-1.5x this loop's time on Intel and Zen 3 hosts, and 2-3x on
 /// Zen 4 depending on where its buffers sat (hosted EPYC 9V74 runners). Only
-/// raw blocks take it: the other bulk copies of a compressed frame stay with
+/// raw blocks take it, and only where [`detect_raw_copy_by_avx2`] answers yes
+/// (on AMD): the other bulk copies of a compressed frame stay with
 /// libc, whose path beat the loop there (z000033 on Broadwell, +1.0% decode
 /// time with the loop up to 16 KiB, +2.6% at every length).
 #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
@@ -1145,6 +1146,26 @@ pub(crate) fn detect_far_copy_by_string_moves() -> bool {
     cfg!(target_feature = "ermsb") && string_moves_win_far_copies()
 }
 
+/// Whether a raw block's copy on 32-bit x86 under the AVX2 tier goes by
+/// [`RawBlockAvx2Kernel`] rather than the baseline copies and libc: on AMD.
+/// Answered when a decoder is built and kept in it, as the far-copy choice is.
+///
+/// Same-host A/B on hosted runners, i686 dashboard shard, our decode time with
+/// the kernel against without: small-10k-random -18..-21% and small-1k-random
+/// -8..-10% on Zen 3 and Zen 4 (EPYC 7763, 9V74), whose 32-bit libc copy fell
+/// into a slow mode at most buffer placements; +3.6..+7% on both cells on
+/// Granite Rapids (Xeon 6975P, 6973P). Other vendors keep the baseline copies.
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2", feature = "std"))]
+pub(crate) fn detect_raw_copy_by_avx2() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| cpu_vendor() == CpuVendor::Amd)
+}
+
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2", not(feature = "std")))]
+pub(crate) fn detect_raw_copy_by_avx2() -> bool {
+    cpu_vendor() == CpuVendor::Amd
+}
+
 /// Whether the AVX2 sequence loop holds its FSE entries as words, their
 /// fields taken out by shifts, rather than as pointers into the tables with
 /// the fields loaded from memory: on Intel's Golden Cove line of P-cores.
@@ -1203,7 +1224,10 @@ fn display_model(eax: u32) -> u32 {
 }
 
 /// The CPU's vendor, from the CPUID leaf 0 vendor string.
-#[cfg(all(target_arch = "x86_64", feature = "kernel-avx2"))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    feature = "kernel-avx2"
+))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CpuVendor {
     Intel,
@@ -1242,7 +1266,37 @@ fn cpuid(leaf: u32) -> [u32; 4] {
     [eax, ebx as u32, ecx, edx]
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "kernel-avx2"))]
+/// EAX, EBX, ECX and EDX of CPUID `leaf` (subleaf 0), on 32-bit x86. The
+/// AVX2 tier is selected only on a CPU that has CPUID, so this runs only
+/// where it exists.
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+fn cpuid(leaf: u32) -> [u32; 4] {
+    let eax: u32;
+    let ebx: u32;
+    let ecx: u32;
+    let edx: u32;
+    // SAFETY: called only once the AVX2 tier was detected, so the CPU has
+    // CPUID, which writes only EAX-EDX. EBX may be reserved by the compiler,
+    // so it is swapped through a scratch register as on x86_64.
+    unsafe {
+        core::arch::asm!(
+            "mov {ebx}, ebx",
+            "cpuid",
+            "xchg {ebx}, ebx",
+            ebx = out(reg) ebx,
+            inout("eax") leaf => eax,
+            inout("ecx") 0u32 => ecx,
+            out("edx") edx,
+            options(nostack, preserves_flags),
+        );
+    }
+    [eax, ebx, ecx, edx]
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    feature = "kernel-avx2"
+))]
 fn cpu_vendor() -> CpuVendor {
     let [_, ebx, ecx, edx] = cpuid(0);
     vendor_from_cpuid(ebx, edx, ecx)
@@ -1250,7 +1304,10 @@ fn cpu_vendor() -> CpuVendor {
 
 /// The vendor named by CPUID leaf 0's vendor string, its three words in EBX,
 /// EDX, ECX order.
-#[cfg(all(target_arch = "x86_64", feature = "kernel-avx2"))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    feature = "kernel-avx2"
+))]
 fn vendor_from_cpuid(ebx: u32, edx: u32, ecx: u32) -> CpuVendor {
     match (ebx, edx, ecx) {
         // "Genu" "ineI" "ntel"
