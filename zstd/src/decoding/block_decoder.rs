@@ -148,6 +148,9 @@ macro_rules! with_raw_copy_kernel {
                 type $K = crate::cpu_kernel::RawBlockAvx2Kernel;
                 $body
             }
+            // Every other tier; a build that carries the scalar tier alone has
+            // none, and the arm is then unreachable.
+            #[allow(unreachable_patterns)]
             _ => {
                 type $K = crate::cpu_kernel::BaselineKernel;
                 $body
