@@ -240,6 +240,19 @@ fn select_x86_kernel_avx2_baseline_picks_avx2() {
     assert_eq!(tag, CpuKernelTag::Avx2);
 }
 
+/// The 32-bit AVX2 tier carries the raw-copy choice in the tier itself: the
+/// raw-loop variant on AMD only, so the decode never asks the vendor again.
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+#[test]
+fn avx2_tier_on_x86_names_the_raw_loop_on_amd_only() {
+    let expected = if cpu_vendor() == CpuVendor::Amd {
+        CpuKernelTag::Avx2RawLoop
+    } else {
+        CpuKernelTag::Avx2
+    };
+    assert_eq!(avx2_tier_x86(), expected);
+}
+
 /// SSE2-only (no BMI2/AVX2) → Sse2, the x86_64 floor above Scalar.
 #[cfg(all(target_arch = "x86_64", feature = "kernel-sse"))]
 #[test]
@@ -296,6 +309,8 @@ fn every_kernel_tag_maps_to_its_lowercase_name() {
     assert_eq!(CpuKernelTag::Bmi2.name(), "bmi2");
     #[cfg(all(target_arch = "x86_64", feature = "kernel-avx2"))]
     assert_eq!(CpuKernelTag::Avx2.name(), "avx2");
+    #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+    assert_eq!(CpuKernelTag::Avx2RawLoop.name(), "avx2");
     #[cfg(all(target_arch = "x86_64", feature = "kernel-vbmi2"))]
     assert_eq!(CpuKernelTag::Vbmi2.name(), "vbmi2");
     #[cfg(all(target_arch = "aarch64", feature = "kernel-neon"))]

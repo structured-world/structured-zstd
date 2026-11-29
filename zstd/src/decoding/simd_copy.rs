@@ -554,6 +554,10 @@ pub(crate) unsafe fn copy_bytes_overshooting_for_bench(
         CpuKernelTag::Avx2 => unsafe {
             copy_bytes_overshooting::<crate::cpu_kernel::Avx2Kernel>(src, dst, copy_at_least)
         },
+        #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+        CpuKernelTag::Avx2RawLoop => unsafe {
+            copy_bytes_overshooting::<crate::cpu_kernel::Avx2Kernel>(src, dst, copy_at_least)
+        },
         #[cfg(all(target_arch = "x86_64", feature = "kernel-vbmi2"))]
         CpuKernelTag::Vbmi2 => unsafe {
             copy_bytes_overshooting::<crate::cpu_kernel::Vbmi2Kernel>(src, dst, copy_at_least)

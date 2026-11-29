@@ -131,6 +131,76 @@ fn compressed_truncated_source_returns_error_no_panic() {
     );
 }
 
+/// Decode a compressed literals section whose Huffman description is two
+/// direct weights (symbols 0 and 1, one bit each) followed by `streams`;
+/// the number of literals it produced.
+fn decode_two_symbol_section(
+    regen: u32,
+    num_streams: u8,
+    streams: &[u8],
+) -> Result<usize, crate::decoding::errors::DecompressLiteralsError> {
+    let mut source = alloc::vec![0x80, 0x10];
+    source.extend_from_slice(streams);
+    let mut target: Vec<u8> = Vec::new();
+    let mut scratch = fresh_scratch();
+    let section = LiteralsSection {
+        ls_type: LiteralsSectionType::Compressed,
+        regenerated_size: regen,
+        compressed_size: Some(source.len() as u32),
+        num_streams: Some(num_streams),
+    };
+    decode_literals_zerocopy(
+        &section,
+        &mut scratch,
+        None,
+        &source,
+        source.len(),
+        true,
+        &mut target,
+        detect_cpu_kernel(),
+    )
+    .map(|view| view.len)
+}
+
+/// A Huffman stream whose last byte is zero has no end marker: the section is
+/// refused as `ExtraPadding` (the count a bit-by-bit marker search gives up
+/// at), in the single-stream decode and in each of the four streams.
+#[test]
+fn a_stream_ending_in_a_zero_byte_is_refused() {
+    use crate::decoding::errors::DecompressLiteralsError;
+    // Eight one-bit symbols then the marker: decodes.
+    let one = decode_two_symbol_section(8, 1, &[0xA5, 0x01]);
+    assert!(
+        matches!(one, Ok(8)),
+        "valid stream must decode, got {one:?}"
+    );
+    let one = decode_two_symbol_section(8, 1, &[0xA5, 0x00]);
+    assert!(
+        matches!(
+            one,
+            Err(DecompressLiteralsError::ExtraPadding { skipped_bits: 9 })
+        ),
+        "single stream ending in zero must be refused, got {one:?}"
+    );
+    // Four one-byte streams (the jump table gives the first three sizes),
+    // each in turn ending in zero.
+    let jumps = [1, 0, 1, 0, 1, 0];
+    for zero in 0..4 {
+        let mut streams = jumps.to_vec();
+        let mut bodies = [0x0Fu8; 4];
+        bodies[zero] = 0;
+        streams.extend_from_slice(&bodies);
+        let four = decode_two_symbol_section(8, 4, &streams);
+        assert!(
+            matches!(
+                four,
+                Err(DecompressLiteralsError::ExtraPadding { skipped_bits: 9 })
+            ),
+            "stream {zero} ending in zero must be refused, got {four:?}"
+        );
+    }
+}
+
 #[test]
 fn rle_view_excludes_pre_existing_target_bytes() {
     // Even if the caller forgot to clear `target`, the returned

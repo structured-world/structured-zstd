@@ -321,7 +321,7 @@ pub fn decode_and_execute_sequences<'fse, B: super::buffer_backend::BufferBacken
         // 32-bit x86 has no AVX2 sequence body either; the portable walk runs
         // with the AVX2 kernel, so its buffer copies take 32-byte chunks.
         #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
-        CpuKernelTag::Avx2 => {
+        CpuKernelTag::Avx2 | CpuKernelTag::Avx2RawLoop => {
             // SAFETY: detect confirmed BMI2 + AVX2.
             unsafe {
                 decode_and_execute_sequences_x86_avx2::<B>(

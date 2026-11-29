@@ -921,6 +921,11 @@ pub(crate) enum CpuKernelTag {
         feature = "kernel-avx2"
     ))]
     Avx2,
+    /// The 32-bit AVX2 tier on a CPU whose raw blocks copy faster by
+    /// [`RawBlockAvx2Kernel`] than by libc (see [`raw_copy_loop_wins`]):
+    /// every path runs [`Avx2Kernel`]'s monomorph except a raw block's copy.
+    #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+    Avx2RawLoop,
     #[cfg(all(target_arch = "x86_64", feature = "kernel-vbmi2"))]
     Vbmi2,
     #[cfg(all(target_arch = "aarch64", feature = "kernel-neon"))]
@@ -968,6 +973,9 @@ pub(crate) fn supported_kernels_for_tests() -> alloc::vec::Vec<CpuKernelTag> {
     ))]
     if std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("avx2") {
         kernels.push(CpuKernelTag::Avx2);
+        // Runs on every AVX2 CPU; the vendor only decides whether it is chosen.
+        #[cfg(target_arch = "x86")]
+        kernels.push(CpuKernelTag::Avx2RawLoop);
     }
     #[cfg(all(target_arch = "aarch64", feature = "kernel-neon"))]
     kernels.push(CpuKernelTag::Neon);
@@ -1032,7 +1040,7 @@ fn detect_cpu_kernel_uncached() -> CpuKernelTag {
                 // one more sequence decoder for a CPU no vendor ships.
                 #[cfg(feature = "kernel-avx2")]
                 if bmi2 && cpu_allows(CpuLevel::Avx2) && is_x86_feature_detected!("avx2") {
-                    return CpuKernelTag::Avx2;
+                    return avx2_tier_x86();
                 }
                 if bmi2 {
                     return CpuKernelTag::Bmi2;
@@ -1092,7 +1100,7 @@ pub(crate) fn detect_cpu_kernel() -> CpuKernelTag {
         let bmi2 = cpu_allows(CpuLevel::Bmi2) && cfg!(target_feature = "bmi2");
         #[cfg(feature = "kernel-avx2")]
         if bmi2 && cpu_allows(CpuLevel::Avx2) && cfg!(target_feature = "avx2") {
-            return CpuKernelTag::Avx2;
+            return avx2_tier_x86();
         }
         if bmi2 {
             return CpuKernelTag::Bmi2;
@@ -1148,22 +1156,27 @@ pub(crate) fn detect_far_copy_by_string_moves() -> bool {
 
 /// Whether a raw block's copy on 32-bit x86 under the AVX2 tier goes by
 /// [`RawBlockAvx2Kernel`] rather than the baseline copies and libc: on AMD.
-/// Answered once and cached; a raw block asks it, frames without one never do.
+/// Asked once, by the tier's detection, which then names
+/// [`CpuKernelTag::Avx2RawLoop`]; no decode path asks it.
 ///
 /// Same-host A/B on hosted runners, i686 dashboard shard, our decode time with
 /// the kernel against without: small-10k-random -18..-21% and small-1k-random
 /// -8..-10% on Zen 3 and Zen 4 (EPYC 7763, 9V74), whose 32-bit libc copy fell
 /// into a slow mode at most buffer placements; +3.6..+7% on both cells on
 /// Granite Rapids (Xeon 6975P, 6973P). Other vendors keep the baseline copies.
-#[cfg(all(target_arch = "x86", feature = "kernel-avx2", feature = "std"))]
-pub(crate) fn detect_raw_copy_by_avx2() -> bool {
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| cpu_vendor() == CpuVendor::Amd)
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+fn raw_copy_loop_wins() -> bool {
+    cpu_vendor() == CpuVendor::Amd
 }
 
-#[cfg(all(target_arch = "x86", feature = "kernel-avx2", not(feature = "std")))]
-pub(crate) fn detect_raw_copy_by_avx2() -> bool {
-    cpu_vendor() == CpuVendor::Amd
+/// The 32-bit AVX2 tier for this CPU, once AVX2 and BMI2 are confirmed.
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+fn avx2_tier_x86() -> CpuKernelTag {
+    if raw_copy_loop_wins() {
+        CpuKernelTag::Avx2RawLoop
+    } else {
+        CpuKernelTag::Avx2
+    }
 }
 
 /// Whether the AVX2 sequence loop holds its FSE entries as words, their
@@ -1378,6 +1391,9 @@ impl CpuKernelTag {
                 feature = "kernel-avx2"
             ))]
             CpuKernelTag::Avx2 => "avx2",
+            // The same instruction tier; the dashboard parses tier names only.
+            #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+            CpuKernelTag::Avx2RawLoop => "avx2",
             #[cfg(all(target_arch = "x86_64", feature = "kernel-vbmi2"))]
             CpuKernelTag::Vbmi2 => "vbmi2",
             #[cfg(all(target_arch = "aarch64", feature = "kernel-neon"))]

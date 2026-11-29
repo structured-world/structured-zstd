@@ -254,7 +254,7 @@ fn decompress_literals<L: ByteScratch>(
         // On 32-bit x86 the AVX2 tier changes only the buffer copies, which
         // literals decoding does not make; they decode as the BMI2 tier does.
         #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
-        CpuKernelTag::Avx2 => unsafe {
+        CpuKernelTag::Avx2 | CpuKernelTag::Avx2RawLoop => unsafe {
             decompress_literals_bmi2(section, scratch, dict, source, target)
         },
         #[cfg(all(

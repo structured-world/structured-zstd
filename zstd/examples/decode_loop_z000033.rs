@@ -153,11 +153,23 @@ fn main() {
         "encode failed"
     );
     compressed.truncate(written);
-    if ours {
-        use structured_zstd::encoding::{CompressionLevel, FrameCompressor};
+    // Our encoder with the same options libzstd took above: the level, the
+    // checksum flag, and long-distance matching when `ldm` asks for it.
+    let rust_compressor = || {
+        use structured_zstd::encoding::{CompressionLevel, CompressionParameters, FrameCompressor};
         let mut compressor: FrameCompressor = FrameCompressor::new(CompressionLevel::Level(level));
+        if ldm {
+            let params = CompressionParameters::builder(CompressionLevel::Level(level))
+                .enable_long_distance_matching(true)
+                .build()
+                .expect("level with long-distance matching");
+            compressor.set_parameters(&params);
+        }
         compressor.set_content_checksum(checksum);
-        compressor.compress_independent_frame_into(&src, &mut compressed);
+        compressor
+    };
+    if ours {
+        rust_compressor().compress_independent_frame_into(&src, &mut compressed);
     }
     let written = compressed.len();
     eprintln!(
@@ -189,10 +201,7 @@ fn main() {
         "enc-rust" => {
             // The encode side of the same frames: one reused compressor, one
             // reused output buffer, a standalone frame per call.
-            use structured_zstd::encoding::{CompressionLevel, FrameCompressor};
-            let mut compressor: FrameCompressor =
-                FrameCompressor::new(CompressionLevel::Level(level));
-            compressor.set_content_checksum(checksum);
+            let mut compressor = rust_compressor();
             let mut out = Vec::new();
             for _ in 0..iters {
                 compressor.compress_independent_frame_into(std::hint::black_box(&src), &mut out);
@@ -212,6 +221,11 @@ fn main() {
                     cctx,
                     zstd_sys::ZSTD_cParameter::ZSTD_c_checksumFlag,
                     i32::from(checksum),
+                );
+                zstd_sys::ZSTD_CCtx_setParameter(
+                    cctx,
+                    zstd_sys::ZSTD_cParameter::ZSTD_c_enableLongDistanceMatching,
+                    i32::from(ldm),
                 );
             }
             let mut out = vec![0u8; dst_cap];

@@ -150,6 +150,35 @@ fn test_ll_default() {
     assert!(table.decode()[59].new_state == 32);
 }
 
+/// The packed code table puts the baseline in the low word and the extra-bit
+/// count in the high one, the layout the sequence loop unpacks; run here at
+/// run time, as the const tables only evaluate it in the compiler.
+#[test]
+fn pack_code_meta_packs_baseline_low_and_extra_bits_high() {
+    let packed = pack_code_meta(&[0, 3, 0x1_0000], &[0, 1, 16]);
+    assert_eq!(packed, [0, 3 | (1 << 32), 0x1_0000 | (16 << 32)]);
+    // Literal-length code 16: baseline 16, one extra bit.
+    assert_eq!(LL_META[16], 16 | (1 << 32));
+}
+
+/// The share read from the normalized counts equals the walk over the built
+/// table, including a less-than-one (-1) long code, which owns one state.
+#[test]
+fn long_share_from_counts_matches_the_table_walk() {
+    use crate::fse::SeqFSETable;
+    // Log 5 = 32 states: code 0 takes 29, code 23 two, code 24 one (-1).
+    let mut probs = alloc::vec![0i32; 25];
+    probs[0] = 29;
+    probs[23] = 2;
+    probs[24] = -1;
+    let mut table = SeqFSETable::new(MAX_OFFSET_CODE);
+    table.build_from_probabilities(5, &probs).unwrap();
+    table.enrich_with_packed_seq_meta(&OF_META);
+    // Three long states, scaled from 32 states to the 256-state reference.
+    assert_eq!(offsets_long_share_from_counts(&table), 3 << 3);
+    assert_eq!(compute_offsets_long_share(&table), 3 << 3);
+}
+
 #[cfg(test)]
 mod offsets_long_share_tests {
     use super::super::compute_offsets_long_share;

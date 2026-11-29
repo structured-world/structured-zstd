@@ -113,6 +113,45 @@ fn build_decoder_refuses_a_wide_fse_weight_in_the_bulk_decode() {
     );
 }
 
+/// An FSE-described weight stream whose last byte is zero has no end marker:
+/// the table is refused as `ExtraPadding`, the count a bit-by-bit search for
+/// the marker gives up at, rather than read from a misplaced start.
+#[test]
+fn build_decoder_refuses_fse_weights_ending_in_a_zero_byte() {
+    use crate::bit_io::BitWriter;
+    use crate::fse::fse_encoder::{FSEEncoder, build_table_from_symbol_counts};
+
+    let weights: Vec<u8> = (0..40).map(|i| if i % 2 == 0 { 1 } else { 2 }).collect();
+    let mut encoded = Vec::new();
+    {
+        let mut writer = BitWriter::from(&mut encoded);
+        let mut counts = [0usize; 13];
+        for &w in &weights {
+            counts[w as usize] += 1;
+        }
+        let table = build_table_from_symbol_counts(&counts, 6, false);
+        let mut encoder = FSEEncoder::new(&table, &mut writer);
+        encoder.encode_interleaved(&weights);
+        writer.flush();
+    }
+    // The same stream decodes; a zero byte past its marker is the defect.
+    let mut valid = alloc::vec![encoded.len() as u8];
+    valid.extend_from_slice(&encoded);
+    assert!(HuffmanTable::new().build_decoder(&valid).is_ok());
+
+    encoded.push(0);
+    let mut description = alloc::vec![encoded.len() as u8];
+    description.extend_from_slice(&encoded);
+    let result = HuffmanTable::new().build_decoder(&description);
+    assert!(
+        matches!(
+            result,
+            Err(HuffmanTableError::ExtraPadding { skipped_bits: 9 })
+        ),
+        "a weight stream ending in a zero byte must be refused, got {result:?}"
+    );
+}
+
 /// A direct-weights description (header `127 + n`, two 4-bit weights a byte).
 fn direct_weights(weights: &[u8]) -> Vec<u8> {
     let mut description = alloc::vec![127 + weights.len() as u8];
