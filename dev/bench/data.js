@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795810442150,
+  "lastUpdate": 1795991281834,
   "repoUrl": "https://github.com/structured-world/structured-zstd",
   "entries": {
     "structured-zstd vs C FFI (x86_64-gnu)": [
@@ -27539,6 +27539,240 @@ window.BENCHMARK_DATA = {
           {
             "name": "decompress/level_3_dfast/low-entropy-1m/c_stream/matrix/c_ffi",
             "value": 0.139,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7b61aec8be67b0ed31c09fdf9b9592fc20180e75",
+          "message": "perf(decoding): small frames ahead of libzstd (#715)\n\n## Summary\n\n- Small level-22 frames (about 4 KiB each, one data block a frame, the\nshape a key-value store reads point by point) decode faster than libzstd\non x86 with AVX2 and BMI2, where they ran 5-9% behind.\n- Raw blocks on 32-bit x86 copy by the AVX2 loop on AMD CPUs, where\n32-bit glibc's copy sits in a slow mode.\n\n## Changes\n\n- Backward bit streams (sequences, Huffman literal streams, FSE-coded\nHuffman weights) read their end marker from the last byte's high bit in\none read, as `BIT_initDStream` does.\n- The AVX2 assembly sequence loop runs a block's every sequence: the\nlast one skips its state updates, every block whose reader holds a plain\nwindow enters, a sequence at the output's end copies exactly by vector\nmoves, a short period is spread from its source, long runs copy 32 bytes\na step. The Rust loop is left to streams under eight bytes and corrupt\ninput.\n- One FSE table-build loop serves all three sequence axes; offset meta\nshares the packed layout of the length meta.\n- The Huffman table fills by weight group with 16-byte stores, sorts\ninto an unzeroed buffer, reloads weight bits without bounds checks, and\nresets per frame by flag; literal stream tails keep their bit count in a\nregister.\n- FSE zero runs and the spread scratch are written by fixed-size stores;\nthe long-offset share comes from the normalized counts.\n- 32-bit x86 on AMD gets its own AVX2 tier tag, resolved once with the\ntier: a raw block's copy (up to 16 KiB) is one match on the tier into\nthe AVX2 copy loop's monomorph; Intel keeps libc.\n- Examples decode and encode lists of standalone frames with either\ncodec into exact-size buffers, with the level, checksum and\nlong-distance-matching options on both encoders.\n\n## Performance\n\nlsm-tree's and RocksDB's real L22 blocks, paired A/B on a Broadwell\nhost, three interleaved rounds:\n\n| frames | main | this PR | libzstd 1.6.0 |\n|---|---|---|---|\n| lsm-tree, cycles | 10.35-10.61G | 9.31-9.53G | 9.51-9.55G |\n| RocksDB, cycles | 11.08-11.31G | 9.92-10.03G | 10.11-10.18G |\n| branch misses | 48-50M / 42M | 30-31M / 26-27M | 40M / 36M |\n| L1i misses | 18-24M | 5.4-7.6M | 4-5M |\n\ni686 on AMD hosted runners (same-host A/B): small-10k-random -15..-44%,\ndict small-10k-random -16..-40%; Intel cells and z000033 unchanged.\n\n## Testing\n\nTests pass on x86_64, i686 and aarch64; every clippy, rustdoc and fmt\ninvocation of the CI workflow (lint, c-abi with i686, no-std with\n`x86_64-unknown-none`, wasm) passes on an x86_64 host. Output is\nbyte-identical.\n\nCloses #713\nCloses #714\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Added a frame decoding and encoding benchmark with selectable modes\nand performance reporting.\n* Expanded benchmark options for exact-sized decoding and encoding with\nthe Rust and FFI implementations.\n\n* **Bug Fixes**\n* Improved decoding reliability and handling of padding, stream\nboundaries, and output limits.\n* Improved decoding performance on supported x86 processors, including\n32-bit systems.\n* Added checks to reject malformed compressed data with excessive\npadding.\n\n* **Tests**\n* Added coverage for padding validation, CPU-specific decoding, copy\nbounds, and metadata handling.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-11-29T23:36:22+02:00",
+          "tree_id": "c5859546e498959c34b8e1baa818ad21558c47ee",
+          "url": "https://github.com/structured-world/structured-zstd/commit/7b61aec8be67b0ed31c09fdf9b9592fc20180e75"
+        },
+        "date": 1795991249975,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "compress/level_22_btultra2/small-4k-log-lines/matrix/pure_rust",
+            "value": 0.054,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/small-4k-log-lines/matrix/pure_rust_raw_skip",
+            "value": 0.054,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/small-4k-log-lines/matrix/c_ffi",
+            "value": 0.072,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/decodecorpus-z000033/matrix/pure_rust",
+            "value": 165.587,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/decodecorpus-z000033/matrix/pure_rust_raw_skip",
+            "value": 161.154,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/decodecorpus-z000033/matrix/c_ffi",
+            "value": 214.365,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/low-entropy-1m/matrix/pure_rust",
+            "value": 0.952,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/low-entropy-1m/matrix/pure_rust_raw_skip",
+            "value": 0.953,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/low-entropy-1m/matrix/c_ffi",
+            "value": 1.469,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/small-4k-log-lines/rust_stream/matrix/pure_rust",
+            "value": 0.001,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/small-4k-log-lines/rust_stream/matrix/c_ffi",
+            "value": 0.002,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/small-4k-log-lines/c_stream/matrix/pure_rust",
+            "value": 0.001,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/small-4k-log-lines/c_stream/matrix/c_ffi",
+            "value": 0.002,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/decodecorpus-z000033/rust_stream/matrix/pure_rust",
+            "value": 1.669,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/decodecorpus-z000033/rust_stream/matrix/c_ffi",
+            "value": 1.806,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/decodecorpus-z000033/c_stream/matrix/pure_rust",
+            "value": 1.687,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/decodecorpus-z000033/c_stream/matrix/c_ffi",
+            "value": 1.821,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/low-entropy-1m/rust_stream/matrix/pure_rust",
+            "value": 0.028,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/low-entropy-1m/rust_stream/matrix/c_ffi",
+            "value": 0.146,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/low-entropy-1m/c_stream/matrix/pure_rust",
+            "value": 0.028,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/low-entropy-1m/c_stream/matrix/c_ffi",
+            "value": 0.144,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/small-4k-log-lines/matrix/pure_rust",
+            "value": 0.005,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/small-4k-log-lines/matrix/pure_rust_raw_skip",
+            "value": 0.005,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/small-4k-log-lines/matrix/c_ffi",
+            "value": 0.005,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/decodecorpus-z000033/matrix/pure_rust",
+            "value": 5.719,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/decodecorpus-z000033/matrix/pure_rust_raw_skip",
+            "value": 5.737,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/decodecorpus-z000033/matrix/c_ffi",
+            "value": 5.994,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/low-entropy-1m/matrix/pure_rust",
+            "value": 0.076,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/low-entropy-1m/matrix/pure_rust_raw_skip",
+            "value": 0.076,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/low-entropy-1m/matrix/c_ffi",
+            "value": 0.19,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/small-4k-log-lines/rust_stream/matrix/pure_rust",
+            "value": 0.001,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/small-4k-log-lines/rust_stream/matrix/c_ffi",
+            "value": 0.002,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/small-4k-log-lines/c_stream/matrix/pure_rust",
+            "value": 0.001,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/small-4k-log-lines/c_stream/matrix/c_ffi",
+            "value": 0.002,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/decodecorpus-z000033/rust_stream/matrix/pure_rust",
+            "value": 1.162,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/decodecorpus-z000033/rust_stream/matrix/c_ffi",
+            "value": 1.22,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/decodecorpus-z000033/c_stream/matrix/pure_rust",
+            "value": 1.162,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/decodecorpus-z000033/c_stream/matrix/c_ffi",
+            "value": 1.222,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/low-entropy-1m/rust_stream/matrix/pure_rust",
+            "value": 0.019,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/low-entropy-1m/rust_stream/matrix/c_ffi",
+            "value": 0.155,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/low-entropy-1m/c_stream/matrix/pure_rust",
+            "value": 0.018,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/low-entropy-1m/c_stream/matrix/c_ffi",
+            "value": 0.186,
             "unit": "ms"
           }
         ]
