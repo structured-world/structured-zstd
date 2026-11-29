@@ -133,7 +133,7 @@ fn write_literals_with<B: super::buffer_backend::BufferBackend, K: crate::cpu_ke
 
 /// Run `$body` with `$K` naming the kernel a raw block's copy takes under the
 /// tier `$kernel`: the scalar tier stays portable, 32-bit x86's
-/// [`CpuKernelTag::Avx2RawLoop`] copies by `RawBlockAvx2Kernel`, and every
+/// `CpuKernelTag::Avx2RawLoop` copies by `RawBlockAvx2Kernel`, and every
 /// other tier by the build's baseline and libc. One match on the tier, each
 /// arm its own monomorph, as the sequence and literals dispatch are.
 macro_rules! with_raw_copy_kernel {
