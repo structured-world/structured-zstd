@@ -82,7 +82,7 @@ fn predefined_fse_caches_match_rebuild_output() {
             &Vec::from(&OFFSET_DEFAULT_DISTRIBUTION[..]),
         )
         .unwrap();
-    of_rebuild.enrich_for_offsets();
+    of_rebuild.enrich_with_packed_seq_meta(&OF_META);
     let of_rebuild_share = compute_offsets_long_share(&of_rebuild);
     let (of_cached, of_cached_share) = predefined_of_table();
     assert_eq!(of_rebuild.accuracy_log, of_cached.accuracy_log);
@@ -107,6 +107,17 @@ fn predefined_fse_caches_match_rebuild_output() {
             a.num_additional_bits, b.num_additional_bits,
             "OF entry {i} num_additional_bits mismatch"
         );
+    }
+}
+
+/// The offset meta shares the packed layout of the length meta: every code's
+/// baseline `1 << c` must come back whole, including the 31-bit one that a
+/// 24-bit baseline field would truncate, with `c` extra bits.
+#[test]
+fn offset_meta_unpacks_every_code_whole() {
+    for (code, &m) in OF_META.iter().enumerate() {
+        assert_eq!(m as u32, 1u32 << code, "OF code {code} baseline");
+        assert_eq!((m >> 32) as u8, code as u8, "OF code {code} extra bits");
     }
 }
 
@@ -144,7 +155,7 @@ mod offsets_long_share_tests {
     use super::super::compute_offsets_long_share;
 
     /// Construct a synthetic offsets [`SeqFSETable`] with the given
-    /// offset code per entry. Mirrors the post-`enrich_for_offsets`
+    /// offset code per entry. Mirrors the offset-meta-enriched
     /// shape used by `compute_offsets_long_share`: each entry's
     /// `num_additional_bits` holds the code (== source byte for
     /// `code < 32`, the only range this helper reads).

@@ -524,3 +524,37 @@ fn initialized_sequence_refill_matches_checked_refill_at_all_boundaries() {
         }
     }
 }
+
+/// The one-read padding skip leaves the reader where the bit-by-bit search
+/// for the end marker leaves it, and refuses exactly where that search does
+/// (a zero last byte, or no byte), for every last byte and for streams
+/// shorter and longer than the eight-byte window.
+#[test]
+fn skip_padding_matches_the_bit_by_bit_search() {
+    for len in [0usize, 1, 3, 8, 13] {
+        for last in 0..=255u8 {
+            let mut bytes = alloc::vec![0x5Au8; len];
+            if let Some(b) = bytes.last_mut() {
+                *b = last;
+            }
+            let mut search = BitReaderReversed::<ScalarKernel>::new(&bytes);
+            let mut skipped = 0i32;
+            loop {
+                let bit = search.get_bits(1);
+                skipped += 1;
+                if bit == 1 || skipped > 8 {
+                    break;
+                }
+            }
+            let mut one_read = BitReaderReversed::<ScalarKernel>::new(&bytes);
+            let got = one_read.skip_padding();
+            if skipped > 8 {
+                assert_eq!(got, Err(skipped), "len {len} last {last:#04x}");
+            } else {
+                assert_eq!(got, Ok(()), "len {len} last {last:#04x}");
+                assert_eq!(one_read.bits_remaining(), search.bits_remaining());
+                assert_eq!(one_read.get_bits(8), search.get_bits(8));
+            }
+        }
+    }
+}

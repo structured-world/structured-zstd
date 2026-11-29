@@ -4,7 +4,15 @@ use crate::decoding::errors::{FSEDecoderError, FSETableError};
 use alloc::vec::Vec;
 
 /// Most probabilities a table description lists: the `u8` alphabet.
-const MAX_PROBABILITIES: usize = 256;
+/// Room for the 256-symbol alphabet and one [`ZERO_CHUNK`] past it, which a
+/// zero run writes whole.
+const MAX_PROBABILITIES: usize = 256 + ZERO_CHUNK;
+
+/// Probabilities a zero run writes at once: one fixed-size store compiles to
+/// a vector move, where a run of its own length is a libc `memset` call.
+/// Sixteen bytes, one store on x86_64 and on i686 with SSE2: runs are mostly a
+/// few zeros, and sixty-four bytes a chunk cost i686 more than the call did.
+const ZERO_CHUNK: usize = 4;
 /// Most states a table spreads: the largest table, `1 << 9`.
 const MAX_SPREAD: usize = 1 << 9;
 
@@ -389,10 +397,11 @@ pub type FSETable = FSETableImpl<Entry, 64>;
 /// entries carrying sequence metadata — matches upstream zstd
 /// `ZSTD_seqSymbol`. The per-entry `symbol` byte is dropped. Build
 /// flow: [`FseEntry::from_raw`] zero-inits `base_value` /
-/// `num_additional_bits` on insert; the LL / ML / OF enrich passes
-/// ([`FSETableImpl::<SeqSymbol>::enrich_with_packed_seq_meta`] +
-/// [`FSETableImpl::<SeqSymbol>::enrich_for_offsets`]) populate them
-/// in a second walk over `decode[]`, reading the source byte from
+/// `num_additional_bits` on insert; the build fuses the LL / ML / OF meta
+/// in, and the enrich pass
+/// ([`FSETableImpl::<SeqSymbol>::enrich_with_packed_seq_meta`]) populates
+/// them for RLE and predefined tables in a second walk over `decode[]`,
+/// reading the source byte from
 /// the persisted `symbol_spread_buffer`.
 // Sequence-section FSE (LL / ML / OF): accuracy_log is capped at 9
 // (`LL_MAX_LOG` / `ML_MAX_LOG`; OF at 8), so the worst-case table is
@@ -533,7 +542,9 @@ impl<E: FseEntry, const CAP: usize> FSETableImpl<E, CAP> {
     /// Empty the table and clear all internal state.
     pub fn reset(&mut self) {
         self.symbol_probabilities.clear();
-        self.symbol_spread_buffer.clear();
+        // The spread scratch is kept: every build writes the slots it reads,
+        // and clearing it would have the next build grow it again with a
+        // libc `memset`, on every table of every frame.
         self.decode_len = 0;
         self.accuracy_log = 0;
     }
@@ -800,7 +811,13 @@ impl<E: FseEntry, const CAP: usize> FSETableImpl<E, CAP> {
         // The two passes below write every one of the `table_size` slots (the
         // probabilities sum to `table_size`, -1 counting as one), so the
         // persistent scratch is only resized, never cleared first.
-        spread.resize(table_size, 0);
+        // Grown once to the largest table this type holds and kept there, so
+        // the zeroing (a libc `memset` for any variable count) runs on the
+        // first build rather than whenever a table outgrows the previous one;
+        // the passes below use its first `table_size` bytes, writing every one.
+        if spread.len() < table_size {
+            spread.resize(CAP, 0);
+        }
 
         // Upstream zstd `ZSTD_buildFSETable_body`-shape per-symbol counter
         // (upstream zstd `symbolNext[]`). Indexed by symbol byte; initialised
@@ -827,16 +844,18 @@ impl<E: FseEntry, const CAP: usize> FSETableImpl<E, CAP> {
         // with a counter of 1. A zero-probability counter is set but never
         // read, since the spread holds no such symbol.
         let probs = symbol_probabilities.as_slice();
+        // `nb_symbols <= max_symbol + 1 <= 256` (checked above), so one bound
+        // covers every counter below instead of a check per symbol.
+        let symbol_next_live = &mut symbol_next[..nb_symbols];
         let mut negative_idx = table_size;
-        for symbol in 0..nb_symbols {
-            let prob = probs[symbol];
+        for (symbol, (&prob, next)) in probs.iter().zip(symbol_next_live.iter_mut()).enumerate() {
             if prob == -1 {
                 negative_idx -= 1;
                 spread[negative_idx] = symbol as u8;
-                symbol_next[symbol].write(1);
+                next.write(1);
             } else {
                 debug_assert!(prob >= 0);
-                symbol_next[symbol].write(prob as u16);
+                next.write(prob as u16);
             }
         }
 
@@ -960,7 +979,10 @@ impl<E: FseEntry, const CAP: usize> FSETableImpl<E, CAP> {
         let decode = &mut decode[..table_size];
         let spread = &spread[..table_size];
         // The sequence meta is chosen once per table, so each variant runs its
-        // own copy of the per-state pass instead of matching on it per state.
+        // own copy of the per-state pass instead of matching on it per state;
+        // all three sequence axes share the packed variant, so one copy runs
+        // for every sequence table, as upstream zstd's single
+        // `ZSTD_buildFSETable_body` does with its base / bits arrays.
         // The spread holds only symbols below `nb_symbols` (both passes write
         // `0..nb_symbols`), and each sequence table is built with the meta of
         // its own alphabet (`max_symbol + 1` codes, which bounds `nb_symbols`
@@ -992,19 +1014,8 @@ impl<E: FseEntry, const CAP: usize> FSETableImpl<E, CAP> {
                         // than `table_size`. A bounds check here would cost a
                         // branch per state for a case those checks exclude.
                         let m = unsafe { *packed.get_unchecked(symbol as usize) };
-                        entry.with_seq_meta(m & 0x00FF_FFFF, (m >> 24) as u8)
+                        entry.with_seq_meta(m as u32, (m >> 32) as u8)
                     },
-                )
-            }
-            SeqMeta::Offsets => {
-                // Offset codes stop at 31 (the offset table's `max_symbol`).
-                assert!(nb_symbols <= 32, "offset table with {nb_symbols} codes");
-                fill_decode_entries(
-                    decode,
-                    spread,
-                    &mut symbol_next,
-                    accuracy_log,
-                    |symbol, entry: E| entry.with_seq_meta(1u32 << symbol, symbol),
                 )
             }
         }
@@ -1027,24 +1038,6 @@ impl<E: FseEntry, const CAP: usize> FSETableImpl<E, CAP> {
         // wall on table-dense btopt frames.
         let total_bits = source.len() * 8;
         let mut bit_pos: usize = 0;
-        #[inline(always)]
-        fn field_at(source: &[u8], bit_pos: usize, n: usize) -> u64 {
-            debug_assert!(n <= 32);
-            let byte = bit_pos >> 3;
-            // Eight bytes in the source: one unaligned load with no slice
-            // check, as upstream's `MEM_readLE32` on its fast path; only the
-            // last few bytes take the padded copy.
-            let window = if byte + 8 <= source.len() {
-                // SAFETY: `byte + 8 <= source.len()`.
-                u64::from_le(unsafe { source.as_ptr().add(byte).cast::<u64>().read_unaligned() })
-            } else {
-                let remaining = &source[byte..];
-                let mut window = [0u8; 8];
-                window[..remaining.len()].copy_from_slice(remaining);
-                u64::from_le_bytes(window)
-            };
-            (window >> (bit_pos & 7)) & ((1u64 << n) - 1)
-        }
         macro_rules! read_bits {
             ($n:expr) => {{
                 let n: usize = $n;
@@ -1086,8 +1079,8 @@ impl<E: FseEntry, const CAP: usize> FSETableImpl<E, CAP> {
         // zero run written in one go, as upstream fills its zeroed
         // `normalizedCounter`, instead of a push or a resize per field.
         let max_symbols = self.max_symbol as usize + 1;
-        debug_assert!(max_symbols <= MAX_PROBABILITIES);
-        self.symbol_probabilities.reserve(max_symbols);
+        debug_assert!(max_symbols + ZERO_CHUNK <= MAX_PROBABILITIES);
+        self.symbol_probabilities.reserve(max_symbols + ZERO_CHUNK);
         let probs = self
             .symbol_probabilities
             .spare_capacity_mut()
@@ -1136,6 +1129,9 @@ impl<E: FseEntry, const CAP: usize> FSETableImpl<E, CAP> {
         // one value where a counter and the sum were two, so the loop keeps
         // its state in registers. Above 1 while the counter is below the sum.
         let mut remaining = probability_sum as i32 + 1;
+        // The width is derived per symbol: keeping it in the loop's state as
+        // upstream's `threshold` measured slower here twice (more
+        // instructions and branch misses in this build).
         while remaining > 1 {
             let max_remaining_value = remaining as u32;
             let bits_to_read = highest_bit_set(max_remaining_value);
@@ -1174,51 +1170,20 @@ impl<E: FseEntry, const CAP: usize> FSETableImpl<E, CAP> {
                     remaining -= 1;
                 }
             } else {
-                // A zero probability is followed by 2-bit repeat fields, each
-                // adding that many zeros, a field of 3 meaning another follows.
-                // Up to 16 fields are read at once and the run of 3s counted
-                // from the trailing ones, as upstream's `FSE_readNCount` does;
-                // the result, the error and its fields are those of reading
-                // them one by one.
-                loop {
-                    let avail = total_bits - bit_pos;
-                    if avail < 2 {
-                        fail!(FSETableError::GetBitsError(
-                            crate::bit_io::GetBitsError::NotEnoughRemainingBits {
-                                requested: 2,
-                                remaining: avail,
-                            },
-                        ));
-                    }
-                    let fields = (avail / 2).min(16);
-                    let window = field_at(source, bit_pos, 2 * fields);
-                    let threes =
-                        (((!window) | (1u64 << (2 * fields))).trailing_zeros() / 2) as usize;
-                    if threes > 0 {
-                        let run_end = len + 3 * threes;
-                        if run_end > max_symbols {
-                            // The first field that passed the alphabet.
-                            let got = len + 3 * ((max_symbols - len) / 3 + 1);
-                            fail!(FSETableError::TooManySymbols { got });
-                        }
-                        // SAFETY: `run_end <= max_symbols`, within the room.
-                        unsafe { core::ptr::write_bytes(probs.add(len), 0, run_end - len) };
-                        len = run_end;
-                        bit_pos += 2 * threes;
-                    }
-                    if threes == fields {
-                        continue;
-                    }
-                    let last = ((window >> (2 * threes)) & 3) as usize;
-                    bit_pos += 2;
-                    let run_end = len + last;
-                    if run_end > max_symbols {
-                        fail!(FSETableError::TooManySymbols { got: run_end });
-                    }
-                    // SAFETY: as above.
-                    unsafe { core::ptr::write_bytes(probs.add(len), 0, last) };
-                    len = run_end;
-                    break;
+                // SAFETY: `probs` has room for `max_symbols + ZERO_CHUNK`
+                // entries, reserved above.
+                let r = unsafe {
+                    read_zero_runs(
+                        source,
+                        total_bits,
+                        &mut bit_pos,
+                        probs,
+                        &mut len,
+                        max_symbols,
+                    )
+                };
+                if let Err(e) = r {
+                    fail!(e);
                 }
             }
         }
@@ -1244,15 +1209,114 @@ impl<E: FseEntry, const CAP: usize> FSETableImpl<E, CAP> {
     }
 }
 
+/// The `n <= 32` bits of a table description at `bit_pos`, little-endian.
+#[inline(always)]
+fn field_at(source: &[u8], bit_pos: usize, n: usize) -> u64 {
+    debug_assert!(n <= 32);
+    let byte = bit_pos >> 3;
+    // Eight bytes in the source: one unaligned load with no slice check, as
+    // upstream's `MEM_readLE32` on its fast path; only the last few bytes take
+    // the padded copy.
+    let window = if byte + 8 <= source.len() {
+        // SAFETY: `byte + 8 <= source.len()`.
+        u64::from_le(unsafe { source.as_ptr().add(byte).cast::<u64>().read_unaligned() })
+    } else {
+        let remaining = &source[byte..];
+        let mut window = [0u8; 8];
+        window[..remaining.len()].copy_from_slice(remaining);
+        u64::from_le_bytes(window)
+    };
+    (window >> (bit_pos & 7)) & ((1u64 << n) - 1)
+}
+
+/// The zeros after a zero probability: 2-bit repeat fields, each adding that
+/// many, a field of 3 meaning another follows. Up to 16 fields are read at
+/// once and the run of 3s counted from the trailing ones, as upstream's
+/// `FSE_readNCount` does; the result, the error and its fields are those of
+/// reading them one by one.
+///
+/// # Safety
+/// `probs` is writable for `max_symbols + ZERO_CHUNK` entries and
+/// `*len <= max_symbols`.
+#[inline(always)]
+unsafe fn read_zero_runs(
+    source: &[u8],
+    total_bits: usize,
+    bit_pos: &mut usize,
+    probs: *mut i32,
+    len: &mut usize,
+    max_symbols: usize,
+) -> Result<(), FSETableError> {
+    // Zeros over `[from, from + n)` in whole chunks: the last chunk runs up to
+    // `ZERO_CHUNK - 1` past the run, into the room past the alphabet, and later
+    // symbols overwrite what it wrote inside it. `n` may be zero.
+    let zero_run = |from: usize, n: usize| {
+        let mut done = 0usize;
+        loop {
+            // SAFETY: `from + n <= max_symbols` (the checks below), so every
+            // chunk ends within `max_symbols + ZERO_CHUNK`, the caller's room.
+            unsafe {
+                probs
+                    .add(from + done)
+                    .cast::<[i32; ZERO_CHUNK]>()
+                    .write_unaligned([0; ZERO_CHUNK]);
+            }
+            done += ZERO_CHUNK;
+            if done >= n {
+                break;
+            }
+        }
+    };
+    loop {
+        let avail = total_bits - *bit_pos;
+        if avail < 2 {
+            return Err(FSETableError::GetBitsError(
+                crate::bit_io::GetBitsError::NotEnoughRemainingBits {
+                    requested: 2,
+                    remaining: avail,
+                },
+            ));
+        }
+        let fields = (avail / 2).min(16);
+        let window = field_at(source, *bit_pos, 2 * fields);
+        let threes = (((!window) | (1u64 << (2 * fields))).trailing_zeros() / 2) as usize;
+        if threes > 0 {
+            let run_end = *len + 3 * threes;
+            if run_end > max_symbols {
+                // The first field that passed the alphabet.
+                let got = *len + 3 * ((max_symbols - *len) / 3 + 1);
+                return Err(FSETableError::TooManySymbols { got });
+            }
+            zero_run(*len, run_end - *len);
+            *len = run_end;
+            *bit_pos += 2 * threes;
+        }
+        if threes == fields {
+            continue;
+        }
+        let last = ((window >> (2 * threes)) & 3) as usize;
+        *bit_pos += 2;
+        let run_end = *len + last;
+        if run_end > max_symbols {
+            return Err(FSETableError::TooManySymbols { got: run_end });
+        }
+        zero_run(*len, last);
+        *len = run_end;
+        return Ok(());
+    }
+}
+
 impl FSETableImpl<SeqSymbol, 512> {
     /// Populate each entry's `base_value` / `num_additional_bits`
-    /// from a packed LL / ML meta table. [`SeqSymbol`] has no
+    /// from a packed LL / ML / OF meta table. [`SeqSymbol`] has no
     /// per-state byte; the source symbol for slot `i` is read from
     /// the persisted `symbol_spread_buffer` (still in place after
-    /// `build_decoding_table` finishes). Mirrors upstream zstd
-    /// `ZSTD_buildSeqTable` post-build enrich for LL / ML.
-    pub(crate) fn enrich_with_packed_seq_meta(&mut self, packed: &[u32]) {
-        debug_assert_eq!(self.decode_len, self.symbol_spread_buffer.len());
+    /// `build_decoding_table` finishes). A symbol past the table gets
+    /// zeros. Mirrors upstream zstd `ZSTD_buildSeqTable` post-build enrich.
+    pub(crate) fn enrich_with_packed_seq_meta(&mut self, packed: &[u64]) {
+        // The spread holds the table's symbols in its first `decode_len`
+        // bytes; it is kept at its grown length between builds.
+        debug_assert!(self.decode_len <= self.symbol_spread_buffer.len());
         for i in 0..self.decode_len {
             let sym = self.symbol_spread_buffer[i] as usize;
             // SAFETY: `i < decode_len`, and the build initialised every entry in
@@ -1260,28 +1324,11 @@ impl FSETableImpl<SeqSymbol, 512> {
             let entry = unsafe { self.decode[i].assume_init_mut() };
             if sym < packed.len() {
                 let meta = packed[sym];
-                entry.base_value = meta & 0x00FF_FFFF;
-                entry.num_additional_bits = (meta >> 24) as u8;
+                entry.base_value = meta as u32;
+                entry.num_additional_bits = (meta >> 32) as u8;
             } else {
                 entry.base_value = 0;
                 entry.num_additional_bits = 0;
-            }
-        }
-    }
-
-    /// Closed-form offset-code enrich: `base = 1 << code`, `num_add = code`
-    /// for `code < 32`. Source byte read from spread buffer.
-    pub(crate) fn enrich_for_offsets(&mut self) {
-        debug_assert_eq!(self.decode_len, self.symbol_spread_buffer.len());
-        for i in 0..self.decode_len {
-            let code = self.symbol_spread_buffer[i];
-            // SAFETY: `i < decode_len`, entry initialised by the build above.
-            let entry = unsafe { self.decode[i].assume_init_mut() };
-            entry.base_value = 0;
-            entry.num_additional_bits = 0;
-            if code < 32 {
-                entry.base_value = 1u32 << code;
-                entry.num_additional_bits = code;
             }
         }
     }
@@ -1291,7 +1338,7 @@ impl FSETableImpl<SeqSymbol, 512> {
     /// sequence with no FSE state-transition bits. Mirrors the upstream zstd
     /// RLE DTable (`accuracy_log = 0`, one entry, `new_state = 0`,
     /// `num_bits = 0`). The caller runs the usual `enrich_with_packed_seq_meta`
-    /// (LL/ML) or `enrich_for_offsets` (OF) pass afterward to fill
+    /// pass with the axis's meta afterward to fill
     /// `base_value` / `num_additional_bits` from `symbol`, so the fused
     /// per-sequence loop reads this axis uniformly with the FSE axes
     /// (init reads 0 state bits, every `update_state` keeps state 0).
@@ -1303,8 +1350,14 @@ impl FSETableImpl<SeqSymbol, 512> {
         // Setting it to the single RLE symbol would reject any subsequent
         // table with more symbols (`TooManySymbols`). `reset` leaves
         // `max_symbol` at the axis maximum, which is correct here.
-        // Spread buffer drives the enrich pass (symbol per slot); one slot.
-        self.symbol_spread_buffer.push(symbol);
+        // Spread buffer drives the enrich pass (symbol per slot); one slot,
+        // the first. `reset` keeps the buffer's length, so the symbol goes
+        // over what slot 0 held rather than after it.
+        if self.symbol_spread_buffer.is_empty() {
+            self.symbol_spread_buffer.push(symbol);
+        } else {
+            self.symbol_spread_buffer[0] = symbol;
+        }
         // Single RLE entry at slot 0 (upstream zstd RLE DTable: one state).
         self.decode[0] = core::mem::MaybeUninit::new(SeqSymbol {
             new_state: 0,
@@ -1417,11 +1470,8 @@ impl SeqSymbol {
 pub enum SeqMeta<'a> {
     /// No sequence meta (Huffman-weight / literal tables).
     None,
-    /// Packed LL / ML meta: `base = m & 0x00FF_FFFF`, `bits = m >> 24`.
-    Packed(&'a [u32]),
-    /// Closed-form OF meta: `base = 1 << code`, `bits = code` for
-    /// `code < 32`; zeros otherwise.
-    Offsets,
+    /// Packed LL / ML / OF meta: `base = m as u32`, `bits = m >> 32`.
+    Packed(&'a [u64]),
 }
 
 pub trait FseEntry: Copy + Default {

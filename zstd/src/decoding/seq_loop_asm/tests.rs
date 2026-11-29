@@ -1,6 +1,6 @@
 //! Counts the assembly loop's exits, so the per-tier decode tests in
 //! `decoding::tier_tests` can tell the loop ran rather than infer it from the
-//! CPU tier and the entry threshold.
+//! CPU tier and the stream's length.
 
 use crate::cpu_kernel::CpuKernelTag;
 
@@ -46,20 +46,24 @@ pub(in crate::decoding) fn exits() -> [u64; 3] {
     EXITS.with(|exits| exits.get())
 }
 
-/// Asserts that since `before` the loop stopped at the stream's start and
-/// handed sequences to Rust. `Done` is not asked for: a block's last
-/// sequences sit in the first bytes of its bit stream, below the floor, so an
-/// entered block ends at `Boundary` unless the stream outlasts its sequences,
-/// which no frame of those tests produces.
+/// Asserts that since `before` the loop ran blocks to their end and never
+/// stopped at the stream's start. The loop runs a block's every sequence,
+/// its window stopping at the stream's first byte, so an entered block of a
+/// valid frame ends `Done` or with its last sequence handed to Rust (a match
+/// over 255 bytes, a dictionary match at the output's end); `Boundary` is
+/// left for a corrupt stream.
 pub(in crate::decoding) fn assert_loop_ran_since(before: [u64; 3], shape: usize) {
     let after = exits();
-    for (exit, name) in [(1, "Boundary"), (2, "Pending")] {
-        assert!(
-            after[exit] > before[exit],
-            "shape {shape}: the assembly loop never exited {name} \
-             (exits before {before:?}, after {after:?})"
-        );
-    }
+    assert!(
+        after[0] + after[2] > before[0] + before[2],
+        "shape {shape}: the assembly loop never ran \
+         (exits before {before:?}, after {after:?})"
+    );
+    assert_eq!(
+        after[1], before[1],
+        "shape {shape}: the assembly loop stopped at the stream's start on a valid frame \
+         (exits before {before:?}, after {after:?})"
+    );
 }
 
 /// Whether the kernels include AVX2, the one whose loop is the assembly; says

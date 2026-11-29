@@ -634,7 +634,10 @@ impl Dictionary {
                 raw_tables,
                 crate::decoding::sequence_section_decoder::OF_MAX_LOG,
             )?;
-            new_dict.fse.offsets.enrich_for_offsets();
+            new_dict
+                .fse
+                .offsets
+                .enrich_with_packed_seq_meta(&crate::decoding::sequence_section_decoder::OF_META);
             // Compute the pipeline-gate long-offset share ONCE here, while the
             // dictionary handle is built, so the per-decode `init_from_dict`
             // path can COPY it instead of re-walking the offsets table on every

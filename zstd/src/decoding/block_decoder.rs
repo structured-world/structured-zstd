@@ -139,6 +139,15 @@ pub fn new() -> BlockDecoder {
     with_kernel(detect_cpu_kernel())
 }
 
+/// Whether a raw block copies under `RawBlockAvx2Kernel` with `kernel`: the
+/// AVX2 tier on a CPU `detect_raw_copy_by_avx2` picks. Asked per raw block, a
+/// cached answer beside a copy of kilobytes, so that frames without raw blocks
+/// carry nothing of it.
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+pub(crate) fn raw_copy_by_avx2(kernel: CpuKernelTag) -> bool {
+    kernel == CpuKernelTag::Avx2 && crate::cpu_kernel::detect_raw_copy_by_avx2()
+}
+
 /// Create a new [BlockDecoder] over a kernel the caller already resolved. A
 /// decoder that builds one per call (a chunked decode does) detects once and
 /// passes the tag here, rather than reading the detection cache every time.
@@ -232,7 +241,20 @@ impl BlockDecoder {
                 let parts = workspace.split();
                 block_fits_the_maximum(header, parts.buffer.block_maximum())?;
                 // One copy per block, under the kernel a literals-only block
-                // takes: the scalar tier stays portable.
+                // takes: the scalar tier stays portable. On 32-bit x86 the
+                // AVX2 tier on AMD copies a block itself rather than through
+                // libc (`RawBlockAvx2Kernel`).
+                #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+                let pushed = if raw_copy_by_avx2(self.kernel) {
+                    parts
+                        .buffer
+                        .try_push::<crate::cpu_kernel::RawBlockAvx2Kernel>(payload)
+                } else if self.kernel == CpuKernelTag::Scalar {
+                    parts.buffer.try_push::<ScalarKernel>(payload)
+                } else {
+                    parts.buffer.try_push::<BaselineKernel>(payload)
+                };
+                #[cfg(not(all(target_arch = "x86", feature = "kernel-avx2")))]
                 let pushed = if self.kernel == CpuKernelTag::Scalar {
                     parts.buffer.try_push::<ScalarKernel>(payload)
                 } else {

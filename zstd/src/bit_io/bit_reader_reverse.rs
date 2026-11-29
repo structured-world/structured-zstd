@@ -173,6 +173,54 @@ impl<'s, K: CpuKernel> BitReaderReversed<'s, K> {
         }
     }
 
+    /// Takes over a position kept outside the reader: the eight-byte window
+    /// at `index`, `consumed` bits of it read. A window at the stream's start
+    /// read past eight bits is held the way [`Self::refill_slow`] holds it,
+    /// the read bits shifted out and counted as extra, so every later read
+    /// and [`Self::bits_remaining`] see the same stream. More than 64 bits
+    /// read (a corrupt stream) leaves an empty container and a negative
+    /// remainder.
+    // Only the AVX2 assembly sequence loop keeps a position outside the reader.
+    #[cfg_attr(
+        not(all(
+            target_arch = "x86_64",
+            feature = "kernel-avx2",
+            not(feature = "fuzz-exports")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn restore_position(&mut self, index: usize, consumed: u64, container: u64) {
+        self.index = index;
+        if index == 0 && consumed > 8 {
+            self.bit_container = container.checked_shl(consumed as u32).unwrap_or(0);
+            self.extra_bits += consumed as usize;
+            self.bits_consumed = 0;
+        } else {
+            debug_assert!(consumed <= 64);
+            self.bit_container = container;
+            self.bits_consumed = consumed as u8;
+        }
+    }
+
+    /// Whether the container is the plain eight-byte window
+    /// `source[index..index + 8]`, refilled after its last read: a source of
+    /// at least eight bytes, and no bits held past the stream's start the
+    /// way [`Self::refill_slow`] holds them. A reader in this state can hand
+    /// its position to the AVX2 assembly sequence loop, which reloads its
+    /// window by the same rule down to the stream's first byte.
+    #[cfg_attr(
+        not(all(
+            target_arch = "x86_64",
+            feature = "kernel-avx2",
+            not(feature = "fuzz-exports")
+        )),
+        allow(dead_code)
+    )]
+    #[inline(always)]
+    pub(crate) fn window_is_plain(&self) -> bool {
+        self.extra_bits == 0 && self.source.len() >= 8 && self.bits_consumed < 8
+    }
+
     /// End-of-stream refill paths — runs when the next 8-byte window would
     /// underflow the source buffer. Keep it cold but inline: an out-of-line
     /// mutable borrow forces the reader's fields into memory across the
@@ -203,6 +251,22 @@ impl<'s, K: CpuKernel> BitReaderReversed<'s, K> {
                 .unwrap_or(0);
             self.extra_bits += self.bits_consumed as usize;
             self.bits_consumed = 0;
+        }
+    }
+
+    /// Consumes the end-of-stream marker: the zero bits above the highest set
+    /// bit of the last byte, and that bit, in one read, as upstream zstd's
+    /// `BIT_initDStream` takes them from the last byte's high bit. Returns
+    /// `Err(9)` when the last byte is zero or there is none, the count a
+    /// bit-by-bit search gives up at (eight zeros and one more bit).
+    #[inline(always)]
+    pub(crate) fn skip_padding(&mut self) -> Result<(), i32> {
+        match self.source.last() {
+            Some(&last) if last != 0 => {
+                self.get_bits(last.leading_zeros() as u8 + 1);
+                Ok(())
+            }
+            _ => Err(9),
         }
     }
 
