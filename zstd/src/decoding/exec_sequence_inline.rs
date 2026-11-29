@@ -127,7 +127,7 @@ macro_rules! exec_sequence_avx2_inline_at {
     ($base:expr, $tail:expr, $cap:expr, $cap_w:expr, $lit_src:expr, $lit_length:expr, $offset:expr, $match_length:expr, $far_copy_by_string_moves:expr) => {{
         use crate::decoding::buffer_backend::sequence_output_fits;
         use crate::decoding::exec_sequence_inline::x86::{
-            copy16, overlap_copy8, wildcopy_no_overlap, wildcopy_overlap_8byte_stride,
+            overlap_copy8, wildcopy_no_overlap, wildcopy_overlap_8byte_stride,
         };
         let lit_length_v: usize = $lit_length;
         let offset_v: usize = $offset;
@@ -174,15 +174,23 @@ macro_rules! exec_sequence_avx2_inline_at {
                 let op_lit = base.add(tail);
                 let op_match = base.add(tail + lit_length_v);
                 let match_src = base.cast_const().add(tail + lit_length_v - offset_v);
-                copy16(op_lit, lit_src_v);
-                if lit_length_v > 16 {
-                    wildcopy_no_overlap(op_lit.add(16), lit_src_v.add(16), lit_length_v - 16);
+                // Experiment: 32-byte literal copy, and 32-byte match copy for
+                // offsets of 32 and more (the gate above reserves 31 bytes).
+                $crate::decoding::exec_sequence_inline::x86::copy32_avx2(op_lit, lit_src_v);
+                if lit_length_v > 32 {
+                    $crate::decoding::exec_sequence_inline::x86::wildcopy_no_overlap_avx2(
+                        op_lit.add(32),
+                        lit_src_v.add(32),
+                        lit_length_v - 32,
+                    );
                 }
-                // Split at `WILDCOPY_VECLEN`, as upstream's `ZSTD_execSequence`
-                // (zstd_decompress_block.c:1077), not at the 32-byte vector
-                // width: a 32-byte arm would add a data-dependent branch to
-                // every match.
-                if match_length_v >= 256 {
+                if match_length_v < 256 && offset_v >= 32 {
+                    $crate::decoding::exec_sequence_inline::x86::wildcopy_no_overlap_avx2(
+                        op_match,
+                        match_src,
+                        match_length_v,
+                    );
+                } else if match_length_v >= 256 {
                     // A long match: a copy from a fixed short distance would read
                     // its own recent stores, so it goes from doubling distances
                     // instead. The gate above leaves room for its 31-byte
@@ -422,8 +430,10 @@ pub(crate) mod x86 {
     /// `PERIOD[offset][lane] = 16 - offset + lane % offset`: a byte shuffle
     /// with this mask spreads the LAST `offset` bytes of a vector over all
     /// sixteen lanes. `static`, not `const`, so a debug build reads it in place
-    /// instead of copying it onto the stack at every use.
+    /// instead of copying it onto the stack at every use. Built where its one
+    /// reader, `overlap_match_shuffle`, is.
     #[cfg(all(
+        target_arch = "x86_64",
         any(feature = "kernel-avx2", test),
         any(feature = "std", target_feature = "ssse3")
     ))]
@@ -442,11 +452,10 @@ pub(crate) mod x86 {
     };
 
     /// `ROTATE[offset][lane] = (lane + 16) % offset`: turns one 16-byte chunk
-    /// of a period-`offset` run into the next one.
-    #[cfg(all(
-        any(feature = "kernel-avx2", test),
-        any(feature = "std", target_feature = "ssse3")
-    ))]
+    /// of a period-`offset` run into the next one. Plain data, so it exists
+    /// wherever the AVX2 tier does: the assembly sequence loop reads it
+    /// whatever the build's baseline.
+    #[cfg(any(feature = "kernel-avx2", test))]
     pub(crate) static ROTATE: [[u8; 16]; 16] = {
         let mut table = [[0u8; 16]; 16];
         let mut offset = 1;
@@ -630,14 +639,30 @@ pub(crate) mod x86 {
             // of an output whose memory reaches its write limit, and below the
             // offset, so its exact copy reads no byte it writes.
             if offset < 32 || match_at > cap_w || match_at + match_length - cap_w >= 32 {
-                return super::exec_sequence_bounded_copy(
-                    base,
-                    tail,
-                    lit_src,
-                    lit_length,
-                    offset,
-                    match_length,
-                );
+                // The exact copy, in sixteen-byte moves with the last ending
+                // at the sequence's end, as upstream's `ZSTD_safecopy` copies
+                // inline (zstd_decompress_block.c, ZSTD_execSequenceEnd): the
+                // portable `exec_sequence_bounded_copy` calls libc memmove for
+                // every piece, a couple of calls a small frame.
+                let op_lit = base.add(tail);
+                copy_forward_exact(op_lit, lit_src, lit_length);
+                let op_match = base.add(match_at);
+                if offset >= 16 || offset >= match_length {
+                    // Every move reads bytes at least sixteen behind it, or
+                    // none of its own output: written before they are read.
+                    copy_forward_exact(op_match, op_match.sub(offset), match_length);
+                } else {
+                    // The period once, then the output doubled: each piece
+                    // reads only bytes already in place.
+                    copy_forward_exact(op_match, op_match.sub(offset), offset);
+                    let mut filled = offset;
+                    while filled < match_length {
+                        let chunk = filled.min(match_length - filled);
+                        copy_forward_exact(op_match.add(filled), op_match, chunk);
+                        filled += chunk;
+                    }
+                }
+                return;
             }
             let op_lit = base.add(tail);
             copy16(op_lit, lit_src);
@@ -654,6 +679,34 @@ pub(crate) mod x86 {
             }
             let at = op_match.add(head);
             copy_short_exact(at, at.sub(offset), rest);
+        }
+    }
+
+    /// Exactly `n` bytes from `src` to `dst`, writing nothing past `dst + n`:
+    /// sixteen-byte moves front to back, the last one ending at `dst + n`.
+    /// Correct when the ranges do not overlap, and when `src` lies at least
+    /// sixteen bytes before `dst`, since each move then reads only bytes an
+    /// earlier one wrote.
+    ///
+    /// # Safety
+    /// `src` readable and `dst` writable for `n` bytes, and one of the two
+    /// conditions above.
+    #[cfg(feature = "kernel-avx2")]
+    #[inline(always)]
+    unsafe fn copy_forward_exact(dst: *mut u8, src: *const u8, n: usize) {
+        unsafe {
+            if n < 32 {
+                copy_short_exact(dst, src, n);
+                return;
+            }
+            let mut at = 0;
+            while at + 16 <= n {
+                copy16(dst.add(at), src.add(at));
+                at += 16;
+            }
+            if at < n {
+                copy16(dst.add(n - 16), src.add(n - 16));
+            }
         }
     }
 

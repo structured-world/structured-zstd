@@ -240,6 +240,19 @@ fn select_x86_kernel_avx2_baseline_picks_avx2() {
     assert_eq!(tag, CpuKernelTag::Avx2);
 }
 
+/// The 32-bit AVX2 tier carries the raw-copy choice in the tier itself: the
+/// raw-loop variant on AMD only, so the decode never asks the vendor again.
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+#[test]
+fn avx2_tier_on_x86_names_the_raw_loop_on_amd_only() {
+    let expected = if cpu_vendor() == CpuVendor::Amd {
+        CpuKernelTag::Avx2RawLoop
+    } else {
+        CpuKernelTag::Avx2
+    };
+    assert_eq!(avx2_tier_x86(), expected);
+}
+
 /// SSE2-only (no BMI2/AVX2) → Sse2, the x86_64 floor above Scalar.
 #[cfg(all(target_arch = "x86_64", feature = "kernel-sse"))]
 #[test]
@@ -296,6 +309,8 @@ fn every_kernel_tag_maps_to_its_lowercase_name() {
     assert_eq!(CpuKernelTag::Bmi2.name(), "bmi2");
     #[cfg(all(target_arch = "x86_64", feature = "kernel-avx2"))]
     assert_eq!(CpuKernelTag::Avx2.name(), "avx2");
+    #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+    assert_eq!(CpuKernelTag::Avx2RawLoop.name(), "avx2");
     #[cfg(all(target_arch = "x86_64", feature = "kernel-vbmi2"))]
     assert_eq!(CpuKernelTag::Vbmi2.name(), "vbmi2");
     #[cfg(all(target_arch = "aarch64", feature = "kernel-neon"))]
@@ -493,4 +508,44 @@ fn cpuid_leaf_zero_spells_a_vendor_string() {
     assert!(name.iter().all(|&b| b == b' ' || b.is_ascii_graphic()));
     // Leaf 1's family is never zero.
     assert!(cpu_family() != 0);
+}
+
+/// The 32-bit CPUID read returns the registers in place too: leaf 0 reports at
+/// least leaf 1 and spells a vendor string. The raw-block copy choice reads
+/// the vendor through it.
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+#[test]
+fn cpuid_leaf_zero_spells_a_vendor_string_on_32_bit_x86() {
+    let [max_leaf, ebx, ecx, edx] = cpuid(0);
+    assert!(max_leaf >= 1);
+    let mut name = [0u8; 12];
+    name[..4].copy_from_slice(&ebx.to_le_bytes());
+    name[4..8].copy_from_slice(&edx.to_le_bytes());
+    name[8..].copy_from_slice(&ecx.to_le_bytes());
+    assert!(name.iter().all(|&b| b == b' ' || b.is_ascii_graphic()));
+}
+
+/// The raw-block copy writes exactly `len` bytes equal to the source, on both
+/// sides of the 16 KiB line where it hands over to libc, and nothing past them.
+/// Only AMD CPUs take it in a decode, so it runs here on any CPU with AVX2.
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2", feature = "std"))]
+#[test]
+fn the_raw_block_copy_writes_exactly_its_length() {
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    let src: alloc::vec::Vec<u8> = (0..40_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    for len in [
+        33, 63, 64, 65, 100, 2048, 10_240, 16_383, 16_384, 16_385, 40_000,
+    ] {
+        let mut dst = alloc::vec![0xA5u8; len + 64];
+        // SAFETY: AVX2 was detected; `src` holds 40 000 bytes and `dst`
+        // `len + 64`, distinct allocations, `len >= 33`.
+        unsafe { RawBlockAvx2Kernel::copy_bulk(src.as_ptr(), dst.as_mut_ptr(), len) };
+        assert_eq!(&dst[..len], &src[..len], "len {len}");
+        assert!(
+            dst[len..].iter().all(|&b| b == 0xA5),
+            "len {len} wrote past its end"
+        );
+    }
 }

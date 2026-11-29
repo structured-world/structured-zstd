@@ -197,7 +197,20 @@ fn pad_with_slack<L: ByteScratch>(
     needs_slack: bool,
 ) -> Result<LiteralsView<'_>, DecompressLiteralsError> {
     if needs_slack {
-        target.resize(base + n + WILDCOPY_OVERLENGTH, 0);
+        // A fixed-size write, which compiles to a couple of vector stores; a
+        // `resize` to the same length calls libc `memset` for a variable count.
+        let len = base + n;
+        debug_assert_eq!(target.len(), len);
+        target.reserve(WILDCOPY_OVERLENGTH);
+        // SAFETY: `reserve` leaves room for the slack past `len`, and the
+        // write initialises every byte `set_len` exposes.
+        unsafe {
+            target
+                .as_mut_ptr()
+                .add(len)
+                .write_bytes(0, WILDCOPY_OVERLENGTH);
+            target.set_len(len + WILDCOPY_OVERLENGTH);
+        }
     }
     Ok(LiteralsView {
         data: &target.as_slice()[base..],
@@ -241,7 +254,7 @@ fn decompress_literals<L: ByteScratch>(
         // On 32-bit x86 the AVX2 tier changes only the buffer copies, which
         // literals decoding does not make; they decode as the BMI2 tier does.
         #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
-        CpuKernelTag::Avx2 => unsafe {
+        CpuKernelTag::Avx2 | CpuKernelTag::Avx2RawLoop => unsafe {
             decompress_literals_bmi2(section, scratch, dict, source, target)
         },
         #[cfg(all(
@@ -431,17 +444,9 @@ fn decompress_literals_impl<K: CpuKernel, L: ByteScratch>(
 
         // Initialize all 4 streams: skip padding and set initial state
         for i in 0..4 {
-            let mut skipped_bits = 0;
-            loop {
-                let val = brs[i].get_bits(1);
-                skipped_bits += 1;
-                if val == 1 || skipped_bits > 8 {
-                    break;
-                }
-            }
-            if skipped_bits > 8 {
-                return Err(DecompressLiteralsError::ExtraPadding { skipped_bits });
-            }
+            brs[i]
+                .skip_padding()
+                .map_err(|skipped_bits| DecompressLiteralsError::ExtraPadding { skipped_bits })?;
             decoders[i].init_state(&mut brs[i]);
         }
 
@@ -566,7 +571,7 @@ fn decompress_literals_impl<K: CpuKernel, L: ByteScratch>(
         // `1 << max_num_bits` by `HuffmanTable::build_decoder`'s `resize`.
         unsafe {
             macro_rules! run {
-                ($bits:literal) => {
+                ($bits:expr) => {
                     run_4stream_burst_loop::<K, $bits>(
                         &mut decoders,
                         &mut brs,
@@ -578,6 +583,13 @@ fn decompress_literals_impl<K: CpuKernel, L: ByteScratch>(
                 };
             }
             match max_num_bits {
+                // The assembly loop takes the shift at run time and five
+                // symbols an iteration at either width, so one monomorph
+                // serves both: two would put two copies of the loop in the
+                // code a stream of small blocks with mixed widths runs on
+                // every frame.
+                #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+                10 | 11 if K::HAS_BMI2 => run!(ASM_TABLE_BITS),
                 10 => run!(10),
                 11 => run!(11),
                 _ => run!(0),
@@ -647,18 +659,10 @@ fn decompress_literals_impl<K: CpuKernel, L: ByteScratch>(
         //just decode the one stream
         assert!(num_streams == 1);
         let mut br = BitReaderReversed::<K>::new(source);
-        let mut skipped_bits = 0;
-        loop {
-            let val = br.get_bits(1);
-            skipped_bits += 1;
-            if val == 1 || skipped_bits > 8 {
-                break;
-            }
-        }
-        if skipped_bits > 8 {
-            //if more than 7 bits are 0, this is not the correct end of the bitstream. Either a bug or corrupted data
-            return Err(DecompressLiteralsError::ExtraPadding { skipped_bits });
-        }
+        // A last byte of zero is not the end of a bit stream: a bug or
+        // corrupted data.
+        br.skip_padding()
+            .map_err(|skipped_bits| DecompressLiteralsError::ExtraPadding { skipped_bits })?;
         // Each symbol is the table entry the next `max_bits` bits index, and
         // takes the entry's code length off the stream, as upstream's
         // `HUF_decodeSymbolX1` looks the bits up and skips them; no state
@@ -734,6 +738,10 @@ fn decompress_literals_impl<K: CpuKernel, L: ByteScratch>(
 
     Ok(bytes_read)
 }
+
+/// The `TABLE_BITS` of [`run_4stream_burst_loop`]'s monomorph for a 10- or
+/// 11-bit table whose width is read at run time (the assembly loop's case).
+const ASM_TABLE_BITS: u8 = 1;
 
 /// One stream's register in [`run_4stream_burst_loop`]: state, pending stream
 /// bits and sentinel fused in a machine word, as upstream zstd's four-stream
@@ -867,18 +875,27 @@ unsafe fn run_4stream_burst_loop<K: CpuKernel, const TABLE_BITS: u8>(
         burst_eligible,
         alloc_upper_bound,
     } = *bounds;
-    debug_assert!(TABLE_BITS == 0 || table_shift == BURST_WORD_BITS - u32::from(TABLE_BITS));
-    let table_shift = if TABLE_BITS == 0 {
+    // `ASM_TABLE_BITS` is a 10- or 11-bit table with the width known at run
+    // time: five symbols an iteration either way, the shift and the bits per
+    // iteration from `bounds`.
+    debug_assert!(
+        TABLE_BITS == 0
+            || TABLE_BITS == ASM_TABLE_BITS
+            || table_shift == BURST_WORD_BITS - u32::from(TABLE_BITS)
+    );
+    let table_shift = if TABLE_BITS == 0 || TABLE_BITS == ASM_TABLE_BITS {
         table_shift
     } else {
         BURST_WORD_BITS - u32::from(TABLE_BITS)
     };
     let symbols_per_burst = if TABLE_BITS == 0 {
         symbols_per_burst
+    } else if TABLE_BITS == ASM_TABLE_BITS {
+        (BURST_WORD_BITS as usize - 9) / 11
     } else {
         (BURST_WORD_BITS as usize - 9) / usize::from(TABLE_BITS)
     };
-    let burst_bits = if TABLE_BITS == 0 {
+    let burst_bits = if TABLE_BITS == 0 || TABLE_BITS == ASM_TABLE_BITS {
         burst_bits
     } else {
         symbols_per_burst as u8 * TABLE_BITS
@@ -1092,7 +1109,11 @@ unsafe fn run_4stream_burst_loop<K: CpuKernel, const TABLE_BITS: u8>(
             (index - bytes_per_iter_upper) / bytes_per_iter_upper + 1
         }
     };
-    let mut any_iter = false;
+    // Whether any iteration ran is read after the loop off `op0`, which every
+    // batch advances (it runs at least one iteration): a flag set inside the
+    // loop would have the first batch peeled off with its own copy of the
+    // loop body, assembly included.
+    let op0_start = op0;
 
     // Upstream's `olimit` shape: the bound is worked out once per batch of
     // iterations that provably pass both gates (output under `ceil`, every
@@ -1113,7 +1134,6 @@ unsafe fn run_4stream_burst_loop<K: CpuKernel, const TABLE_BITS: u8>(
         if iters == 0 || ip1 < ip0 || ip2 < ip1 || ip3 < ip2 {
             break;
         }
-        any_iter = true;
         // SAFETY: `iters` bursts from `op0` end at most `symbols_per_burst`
         // past `ceil`, inside the allocation.
         let olimit = unsafe { op0.add(iters * symbols_per_burst) };
@@ -1122,7 +1142,7 @@ unsafe fn run_4stream_burst_loop<K: CpuKernel, const TABLE_BITS: u8>(
         // an iteration measured 0.5-1.5% slower on Zen 3 and Zen 5, and at
         // their own six or seven level with it.
         #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
-        if K::HAS_BMI2 && (TABLE_BITS == 10 || TABLE_BITS == 11) {
+        if K::HAS_BMI2 && (TABLE_BITS == ASM_TABLE_BITS || TABLE_BITS == 10 || TABLE_BITS == 11) {
             // SAFETY: the kernel guarantees BMI2; both widths take five
             // symbols per stream an iteration, the batch bound above admits
             // `iters` iterations at worst-case consumption, and the loop runs
@@ -1189,7 +1209,7 @@ unsafe fn run_4stream_burst_loop<K: CpuKernel, const TABLE_BITS: u8>(
 
     // No iter ran → `brs` / `decoders` untouched; the drain resumes from the
     // post-`init_state` reader.
-    if !any_iter {
+    if op0 == op0_start {
         return;
     }
 

@@ -116,17 +116,8 @@ where
 
     // Skip the 0-padding at the end of the last byte and consume the
     // start-of-stream `1` bit.
-    let mut skipped_bits = 0;
-    loop {
-        let val = br.get_bits(1);
-        skipped_bits += 1;
-        if val == 1 || skipped_bits > 8 {
-            break;
-        }
-    }
-    if skipped_bits > 8 {
-        return Err(DecodeSequenceError::ExtraPadding { skipped_bits }.into());
-    }
+    br.skip_padding()
+        .map_err(|skipped_bits| DecodeSequenceError::ExtraPadding { skipped_bits })?;
 
     // RLE-mode axes are handled uniformly: `maybe_update_fse_tables`
     // builds a degenerate single-state table for them, so the fused
@@ -330,7 +321,7 @@ pub fn decode_and_execute_sequences<'fse, B: super::buffer_backend::BufferBacken
         // 32-bit x86 has no AVX2 sequence body either; the portable walk runs
         // with the AVX2 kernel, so its buffer copies take 32-byte chunks.
         #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
-        CpuKernelTag::Avx2 => {
+        CpuKernelTag::Avx2 | CpuKernelTag::Avx2RawLoop => {
             // SAFETY: detect confirmed BMI2 + AVX2.
             unsafe {
                 decode_and_execute_sequences_x86_avx2::<B>(
@@ -707,13 +698,11 @@ pub(crate) fn execute_one_sequence_pipelined<
 /// fuzz-time tripwire for future invariant breaks, not a runtime
 /// release-mode bounds check.
 ///
-/// Layout: low 24 bits = baseline (max 65536 fits), high 8 bits =
-/// extra_bits (max 16). One u32 load on the hot path returns both
-/// fields — replaces the previous pair of separate `LL_BASE[idx]` +
-/// `LL_EXTRA_BITS[idx]` loads (two distinct cache-line touches into
-/// 144 B + 36 B = 180 B; packed table is 144 B = one contiguous
-/// region).
-pub(crate) const LL_META: [u32; 36] = pack_code_meta(
+/// Layout: low 32 bits = baseline, bits 32..40 = extra_bits (max 16).
+/// One load returns both fields, and the offset codes' meta
+/// ([`OF_META`], baselines up to `1 << 31`) shares the layout, so one
+/// table-build loop serves all three sequence axes.
+pub(crate) const LL_META: [u64; 36] = pack_code_meta(
     &[
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48,
         64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
@@ -727,7 +716,7 @@ pub(crate) const LL_META: [u32; 36] = pack_code_meta(
 /// Packed (baseline, extra_bits) pairs for match-length codes.
 /// Upstream zstd parity: `ML_base` + `ML_bits`. Codes 0..=52 per Zstandard
 /// format §3.1.1.3.2.1.1.2. Same packed layout as [`LL_META`].
-pub(crate) const ML_META: [u32; 53] = pack_code_meta(
+pub(crate) const ML_META: [u64; 53] = pack_code_meta(
     &[
         3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
         27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515,
@@ -739,21 +728,29 @@ pub(crate) const ML_META: [u32; 53] = pack_code_meta(
     ],
 );
 
+/// Packed (baseline, extra_bits) pairs for offset codes: code `c` reads `c`
+/// extra bits over a baseline of `1 << c` (Zstandard format
+/// §3.1.1.3.2.1.1.3), codes 0..=31. Same packed layout as [`LL_META`].
+pub(crate) const OF_META: [u64; 32] = {
+    let mut out = [0u64; 32];
+    let mut c = 0;
+    while c < 32 {
+        out[c] = (1u64 << c) | ((c as u64) << 32);
+        c += 1;
+    }
+    out
+};
+
 /// Build the packed (baseline, extra_bits) table at compile time so the
 /// const arrays above are self-validating against the source spec.
-const fn pack_code_meta<const N: usize>(bases: &[u32; N], extra_bits: &[u8; N]) -> [u32; N] {
-    let mut out = [0u32; N];
+const fn pack_code_meta<const N: usize>(bases: &[u32; N], extra_bits: &[u8; N]) -> [u64; N] {
+    let mut out = [0u64; N];
     let mut i = 0;
     while i < N {
-        // Compile-time gate: keep the high 8 bits of `bases[i]`
-        // available for the packed extra_bits field, and keep
-        // extra_bits within the Zstandard format limit (max 16 bits
-        // per §3.1.1.3.2.1.1). Any spec extension that violates
-        // either invariant fails the build instead of silently
-        // clobbering the packed payload.
-        assert!(bases[i] & 0xFF00_0000 == 0, "baseline must fit in 24 bits");
+        // Compile-time gate: extra_bits within the Zstandard format limit
+        // (max 16 bits per §3.1.1.3.2.1.1).
         assert!(extra_bits[i] <= 16, "extra_bits exceeds zstd format limit");
-        out[i] = bases[i] | ((extra_bits[i] as u32) << 24);
+        out[i] = bases[i] as u64 | ((extra_bits[i] as u64) << 32);
         i += 1;
     }
     out
@@ -782,7 +779,7 @@ pub(crate) fn compute_offsets_long_share(offsets: &crate::fse::SeqFSETable) -> u
     const OFFSET_FSE_LOG: u32 = 8;
     const LONG_OFFSET_CODE_THRESHOLD: u32 = 22;
     let table_log = offsets.accuracy_log as u32;
-    // `SeqSymbol` has no per-state byte; after `enrich_for_offsets`
+    // `SeqSymbol` has no per-state byte; with the offset meta attached
     // the source offset code lives in `num_additional_bits`
     // (`code` for `code < 32`, `0` otherwise — long codes are
     // bounded by the format spec at 31).
@@ -797,6 +794,35 @@ pub(crate) fn compute_offsets_long_share(offsets: &crate::fse::SeqFSETable) -> u
     raw << OFFSET_FSE_LOG.saturating_sub(table_log)
 }
 
+/// [`compute_offsets_long_share`] for a table just built from a description,
+/// read from its normalized counts: a symbol with count `c > 0` owns `c`
+/// states and a less-than-one (`-1`) symbol owns one, so the long codes'
+/// states are the sum over at most nine counts instead of a walk over every
+/// state.
+fn offsets_long_share_from_counts(offsets: &crate::fse::SeqFSETable) -> u32 {
+    const OFFSET_FSE_LOG: u32 = 8;
+    const FIRST_LONG_OFFSET_CODE: usize = 23;
+    let counts = offsets.symbol_probabilities.as_slice();
+    let mut raw = 0u32;
+    for &count in counts.get(FIRST_LONG_OFFSET_CODE..).unwrap_or(&[]) {
+        // Counts are validated by the build: each is -1 or in 0..=2^log.
+        raw += if count < 0 { 1 } else { count as u32 };
+    }
+    // `table_log <= OF_MAX_LOG = 8`, enforced by the description parse.
+    let share = raw << (OFFSET_FSE_LOG - offsets.accuracy_log as u32);
+    debug_assert_eq!(share, compute_offsets_long_share(offsets));
+    share
+}
+
+/// Long-offset share of an RLE offsets table: its one state is the whole
+/// table, scaled to the 256-state reference.
+const fn rle_offsets_long_share(code: u8) -> u32 {
+    if code > 22 { 1 << 8 } else { 0 }
+}
+
+/// Out of line, as upstream zstd keeps `ZSTD_decodeSeqHeaders`: inlined into
+/// the per-tier sequence monoliths it reshapes their hot loop.
+#[inline(never)]
 pub(crate) fn maybe_update_fse_tables(
     section: &SequencesHeader,
     source: &[u8],
@@ -877,12 +903,12 @@ pub(crate) fn maybe_update_fse_tables(
             let bytes = scratch.offsets.build_decoder_fused(
                 of_source,
                 OF_MAX_LOG,
-                crate::fse::SeqMeta::Offsets,
+                crate::fse::SeqMeta::Packed(&OF_META),
             )?;
             vprintln!("Updating of table");
             vprintln!("Used bytes: {}", bytes);
             bytes_read += bytes;
-            scratch.offsets_long_share = compute_offsets_long_share(&scratch.offsets);
+            scratch.offsets_long_share = offsets_long_share_from_counts(&scratch.offsets);
         }
         ModeType::RLE => {
             vprintln!("Use RLE of table");
@@ -899,8 +925,12 @@ pub(crate) fn maybe_update_fse_tables(
             // Build a degenerate 1-state table so the fused decode path
             // handles this axis uniformly (no separate RLE fallback).
             scratch.offsets.build_rle(of_source[0]);
-            scratch.offsets.enrich_for_offsets();
-            scratch.offsets_long_share = compute_offsets_long_share(&scratch.offsets);
+            scratch.offsets.enrich_with_packed_seq_meta(&OF_META);
+            scratch.offsets_long_share = rle_offsets_long_share(of_source[0]);
+            debug_assert_eq!(
+                scratch.offsets_long_share,
+                compute_offsets_long_share(&scratch.offsets)
+            );
         }
         ModeType::Predefined => {
             vprintln!("Use predefined of table");
@@ -919,8 +949,8 @@ pub(crate) fn maybe_update_fse_tables(
                 scratch
                     .offsets
                     .build_from_probabilities(OF_DEFAULT_ACC_LOG, &OFFSET_DEFAULT_DISTRIBUTION)?;
-                scratch.offsets.enrich_for_offsets();
-                scratch.offsets_long_share = compute_offsets_long_share(&scratch.offsets);
+                scratch.offsets.enrich_with_packed_seq_meta(&OF_META);
+                scratch.offsets_long_share = offsets_long_share_from_counts(&scratch.offsets);
                 scratch.mark_of_local();
             }
         }
@@ -1083,7 +1113,7 @@ pub(crate) fn predefined_of_table() -> (&'static crate::fse::SeqFSETable, u32) {
         let mut t = crate::fse::SeqFSETable::new(MAX_OFFSET_CODE);
         t.build_from_probabilities(OF_DEFAULT_ACC_LOG, &OFFSET_DEFAULT_DISTRIBUTION)
             .expect("OFFSET_DEFAULT_DISTRIBUTION is a static RFC 8878 constant");
-        t.enrich_for_offsets();
+        t.enrich_with_packed_seq_meta(&OF_META);
         let share = compute_offsets_long_share(&t);
         (t.into(), share)
     });

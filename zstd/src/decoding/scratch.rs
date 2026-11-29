@@ -397,13 +397,11 @@ pub(crate) fn reset_entropy(huf: &mut HuffmanScratch, fse: &mut FSEScratch) {
     // frame attached the same one.
     fse.frame = fse.frame.wrapping_add(1);
 
-    // Same lazy-entropy skip as the FSE tables above: a Huffman table that
-    // was never built this round (`max_num_bits == 0`) is already in its
-    // reset state, so re-running `reset` (clearing 6 buffers + the
-    // `[0; 13]` rank-count memset) is wasted no-op work on RAW / RLE / raw-
-    // literal frames. Byte-identical.
+    // A built Huffman table is only marked unbuilt: every reader of its
+    // weights and ranks is gated on `max_num_bits != 0`, and the next build
+    // rewrites them all. One never built this round is unbuilt already.
     if huf.table.max_num_bits != 0 {
-        huf.table.reset();
+        huf.table.invalidate();
     }
     // Mirror the FSE detach: a reused workspace must not read a
     // previous frame's dictionary Huffman table.

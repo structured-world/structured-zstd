@@ -26,10 +26,16 @@ fn main() {
     // content_checksum_flag = 1 so the decode loop exercises the post-decode
     // XXH64 verify pass; "ldm" turns on long-distance matching. The
     // benchmark's `level_<N>_*_ldm` decode cells read frames with both, so
-    // reproduce one with `checksum,ldm`.
+    // reproduce one with `checksum,ldm`. "exact" decodes into a buffer of
+    // exactly the content size, as a caller that knows it allocates, with no
+    // room past it for either decoder's wide copies.
     let options: Vec<&str> = args.get(5).map_or(Vec::new(), |s| s.split(',').collect());
     let checksum = options.contains(&"checksum");
     let ldm = options.contains(&"ldm");
+    let exact = options.contains(&"exact");
+    // "ours" decodes the frame our encoder writes (one standalone frame, as
+    // `compress_independent_frame` emits per block) instead of libzstd's.
+    let ours = options.contains(&"ours");
 
     // Source resolution. This example is named after the `z000033` corpus,
     // so an explicit path or the in-tree corpus is the contract. The LCG
@@ -147,6 +153,30 @@ fn main() {
         "encode failed"
     );
     compressed.truncate(written);
+    // Our encoder with the same options libzstd took above: the level, the
+    // checksum flag, and long-distance matching when `ldm` asks for it.
+    let rust_compressor = || {
+        use structured_zstd::encoding::{CompressionLevel, CompressionParameters, FrameCompressor};
+        let mut compressor: FrameCompressor = FrameCompressor::new(CompressionLevel::Level(level));
+        if ldm {
+            let params = CompressionParameters::builder(CompressionLevel::Level(level))
+                .enable_long_distance_matching(true)
+                .build()
+                .expect("level with long-distance matching");
+            compressor.set_parameters(&params);
+        }
+        compressor.set_content_checksum(checksum);
+        compressor
+    };
+    if ours {
+        rust_compressor().compress_independent_frame_into(&src, &mut compressed);
+    }
+    let written = compressed.len();
+    eprintln!(
+        "frame by {}, last bytes {:02x?}",
+        if ours { "structured-zstd" } else { "libzstd" },
+        &compressed[written.saturating_sub(8)..]
+    );
     eprintln!(
         "encoded {} bytes → {} bytes at level {}",
         src.len(),
@@ -159,7 +189,7 @@ fn main() {
         (compressed[4] >> 2) & 1
     );
 
-    let mut target = vec![0u8; n + WILDCOPY_OVERLENGTH];
+    let mut target = vec![0u8; if exact { n } else { n + WILDCOPY_OVERLENGTH }];
     // Pre-touch pages so first iter doesn't pay anon-fault cost.
     for chunk in target.chunks_mut(4096) {
         chunk[0] = 0;
@@ -168,6 +198,52 @@ fn main() {
     let start = std::time::Instant::now();
     let mut total = 0usize;
     match mode {
+        "enc-rust" => {
+            // The encode side of the same frames: one reused compressor, one
+            // reused output buffer, a standalone frame per call.
+            let mut compressor = rust_compressor();
+            let mut out = Vec::new();
+            for _ in 0..iters {
+                compressor.compress_independent_frame_into(std::hint::black_box(&src), &mut out);
+                total = total.wrapping_add(out.len());
+            }
+        }
+        "enc-ffi" => {
+            let cctx = unsafe { zstd_sys::ZSTD_createCCtx() };
+            assert!(!cctx.is_null(), "ZSTD_createCCtx failed");
+            unsafe {
+                zstd_sys::ZSTD_CCtx_setParameter(
+                    cctx,
+                    zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel,
+                    level,
+                );
+                zstd_sys::ZSTD_CCtx_setParameter(
+                    cctx,
+                    zstd_sys::ZSTD_cParameter::ZSTD_c_checksumFlag,
+                    i32::from(checksum),
+                );
+                zstd_sys::ZSTD_CCtx_setParameter(
+                    cctx,
+                    zstd_sys::ZSTD_cParameter::ZSTD_c_enableLongDistanceMatching,
+                    i32::from(ldm),
+                );
+            }
+            let mut out = vec![0u8; dst_cap];
+            for _ in 0..iters {
+                let w = unsafe {
+                    zstd_sys::ZSTD_compress2(
+                        cctx,
+                        out.as_mut_ptr() as *mut core::ffi::c_void,
+                        dst_cap,
+                        std::hint::black_box(src.as_ptr()) as *const core::ffi::c_void,
+                        src.len(),
+                    )
+                };
+                assert_eq!(unsafe { zstd_sys::ZSTD_isError(w) }, 0, "ZSTD_compress2");
+                total = total.wrapping_add(w);
+            }
+            unsafe { zstd_sys::ZSTD_freeCCtx(cctx) };
+        }
         "ffi" => {
             // Reuse one DCtx to mirror the c_ffi compare_ffi arm. RAII
             // guard ensures `ZSTD_freeDCtx` runs even if the per-iter

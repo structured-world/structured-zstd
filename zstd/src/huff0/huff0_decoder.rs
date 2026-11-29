@@ -171,11 +171,19 @@ impl<'t> HuffmanDecoder<'t> {
                 (entry >> 8) as u8
             }};
         }
+        // The bit count is tested here, where it lives in a register; only a
+        // reload hands it to the reader and takes the new window back, so no
+        // group waits on the count stored by the group before it.
+        container = br.bit_container;
+        consumed = br.bits_consumed;
         macro_rules! reload {
             () => {{
-                br.ensure_bits(group_bits);
-                container = br.bit_container;
-                consumed = br.bits_consumed;
+                if consumed + group_bits > 64 {
+                    br.bits_consumed = consumed;
+                    br.refill();
+                    container = br.bit_container;
+                    consumed = br.bits_consumed;
+                }
             }};
         }
         while cursor + 4 <= end {
@@ -186,7 +194,6 @@ impl<'t> HuffmanDecoder<'t> {
                 unsafe { target.add(cursor).write(byte) };
                 cursor += 1;
             }
-            br.bits_consumed = consumed;
         }
         // `bits_remaining` does not depend on when the reader reloads (the
         // padding lands in `extra_bits` or in `bits_consumed` alike), so the
@@ -199,8 +206,8 @@ impl<'t> HuffmanDecoder<'t> {
                 unsafe { target.add(cursor).write(byte) };
                 cursor += 1;
             }
-            br.bits_consumed = consumed;
         }
+        br.bits_consumed = consumed;
         self.state = state;
         cursor
     }
@@ -234,17 +241,16 @@ pub struct HuffmanTable {
     /// value is 12 or lower.
     pub max_num_bits: u8,
     state_mask: u64,
-    bit_ranks: [u32; (MAX_MAX_NUM_BITS as usize) + 1],
     /// Running `sum(1 << (w - 1))` accumulated WHILE weights decode
     /// (upstream zstd `HUF_readStats` keeps the same running stats), replacing a
     /// separate post-decode pass over `weights`.
     weight_sum: u32,
     /// Per-weight occurrence counts accumulated during weight decode
-    /// (upstream zstd `rankStats`); `bit_ranks` derives from this without
-    /// re-walking the code-length array.
+    /// (upstream zstd `rankStats`); the table fill walks the weight groups
+    /// from these counts without re-walking the weights.
     weight_rank_count: [u32; (MAX_MAX_NUM_BITS as usize) + 1],
     /// Inferred last weight, stashed by `compute_huffman_bits` for the
-    /// `bit_ranks` derivation in `build_table_from_weights`.
+    /// table fill in `build_table_from_weights`.
     last_weight: u8,
     /// In some cases, the list of weights is compressed using FSE compression.
     fse_table: FSETable,
@@ -296,7 +302,6 @@ impl HuffmanTable {
             SymbolBuf::init_in_place(addr_of_mut!((*this).weights));
             addr_of_mut!((*this).max_num_bits).write(0);
             addr_of_mut!((*this).state_mask).write(0);
-            addr_of_mut!((*this).bit_ranks).write([0; (MAX_MAX_NUM_BITS as usize) + 1]);
             addr_of_mut!((*this).weight_sum).write(0);
             addr_of_mut!((*this).weight_rank_count).write([0; (MAX_MAX_NUM_BITS as usize) + 1]);
             addr_of_mut!((*this).last_weight).write(0);
@@ -312,7 +317,6 @@ impl HuffmanTable {
             weights: SymbolBuf::with_capacity(256),
             max_num_bits: 0,
             state_mask: 0,
-            bit_ranks: [0; (MAX_MAX_NUM_BITS as usize) + 1],
             weight_sum: 0,
             weight_rank_count: [0; (MAX_MAX_NUM_BITS as usize) + 1],
             last_weight: 0,
@@ -341,11 +345,22 @@ impl HuffmanTable {
         self.weights.clear();
         self.max_num_bits = 0;
         self.state_mask = 0;
-        self.bit_ranks.fill(0);
         self.weight_sum = 0;
         self.weight_rank_count = [0; (MAX_MAX_NUM_BITS as usize) + 1];
         self.last_weight = 0;
         self.fse_table.reset();
+    }
+
+    /// Mark the table unbuilt for a new frame, as upstream zstd's
+    /// `ZSTD_decompressBegin` drops `litEntropy` instead of clearing the
+    /// table: a treeless section then finds no table, and every build parses
+    /// its weights and fills its rank arrays from scratch, so the build state
+    /// that [`Self::reset`] also clears is left as it is.
+    #[inline]
+    pub(crate) fn invalidate(&mut self) {
+        self.packed_decode.clear();
+        self.max_num_bits = 0;
+        self.state_mask = 0;
     }
 
     /// Code length of every symbol the parsed description lists, 0 for a
@@ -480,19 +495,11 @@ impl HuffmanTable {
 
                 bits_read += (bytes_used_by_fse_header + compressed_length) * 8;
 
-                //skip the 0 padding at the end of the last byte of the bit stream and throw away the first 1 found
-                let mut skipped_bits = 0;
-                loop {
-                    let val = br.get_bits(1);
-                    skipped_bits += 1;
-                    if val == 1 || skipped_bits > 8 {
-                        break;
-                    }
-                }
-                if skipped_bits > 8 {
-                    //if more than 7 bits are 0, this is not the correct end of the bitstream. Either a bug or corrupted data
-                    return Err(err::ExtraPadding { skipped_bits });
-                }
+                // Skip the 0 padding at the end of the last byte of the bit
+                // stream and the first 1 above it; a last byte of zero is
+                // not the end of a bit stream.
+                br.skip_padding()
+                    .map_err(|skipped_bits| err::ExtraPadding { skipped_bits })?;
 
                 dec1.init_state(&mut br)?;
                 dec2.init_state(&mut br)?;
@@ -572,7 +579,10 @@ impl HuffmanTable {
                 let mut rank16 = [0u32; 16];
                 let mut max_weight = 0u8;
                 while br.index >= 8 && weight_count + 4 <= 255 {
-                    br.refill();
+                    // SAFETY: at most 64 bits are consumed between reloads, and
+                    // the padding read above loaded the window that every
+                    // reload since has only moved toward the stream's start.
+                    unsafe { br.refill_sequence() };
                     macro_rules! bulk_weight {
                         ($s:expr, $at:expr) => {{
                             let w = ($s >> 16) as u8;
@@ -712,8 +722,8 @@ impl HuffmanTable {
     /// Derive `max_num_bits` and the last symbol's weight from the parsed
     /// `weights`, returning `max_bits`. This is the slice of the table build
     /// the ENCODER side needs: [`Self::to_encoder_table`] reads only the
-    /// weights + `max_num_bits`. The decode lookup-table fill (`bit_ranks` /
-    /// `packed_decode` / rank offsets) is decoder-only and lives in
+    /// weights + `max_num_bits`. The decode lookup-table fill
+    /// (`packed_decode`) is decoder-only and lives in
     /// [`Self::build_table_from_weights`].
     fn compute_huffman_bits(&mut self) -> Result<u8, HuffmanTableError> {
         use HuffmanTableError as err;
@@ -751,43 +761,7 @@ impl HuffmanTable {
 
     fn build_table_from_weights(&mut self) -> Result<(), HuffmanTableError> {
         let max_bits = self.compute_huffman_bits()?;
-
-        // Derive the code-length histogram from the per-weight counts
-        // accumulated during weight decode instead of re-walking the weights:
-        // a weight `w > 0` maps to code length `max_bits + 1 - w`, weight 0
-        // stays code-length 0, and the inferred last symbol contributes
-        // one extra entry at its derived length.
-        self.bit_ranks.fill(0);
-        self.bit_ranks[0] = self.weight_rank_count[0];
-        for w in 1..=max_bits {
-            self.bit_ranks[(max_bits + 1 - w) as usize] = self.weight_rank_count[w as usize];
-        }
-        self.bit_ranks[(max_bits + 1 - self.last_weight) as usize] += 1;
-
-        let table_size = 1usize << self.max_num_bits;
-
-        // Starting offset for each code-length rank, in a fixed local
-        // sized 16 so the fill loop below indexes it with a masked code
-        // length and the optimizer drops the bounds check (code lengths
-        // cap at MAX_MAX_NUM_BITS = 12). Same descending prefix walk as
-        // the previous heap-allocated form.
-        let mut rank_start = [0usize; 16];
-        for bits in (1..=max_bits).rev() {
-            rank_start[bits as usize - 1] = rank_start[bits as usize]
-                + self.bit_ranks[bits as usize] as usize * (1 << (max_bits - bits));
-        }
-
-        // The rank walk partitions [0, table_size) into one contiguous run
-        // per code length (no gaps, no overlap), so the fill loop below
-        // initialises every slot — the upstream zstd likewise skips the table
-        // pre-zero (`ZSTD_memset ... is not necessary`). Assert the total
-        // span equals `table_size` before trusting the unchecked `set_len`.
-        assert!(
-            rank_start[0] == table_size,
-            "rank_start[0]: {} should be: {}",
-            rank_start[0],
-            table_size
-        );
+        let table_size = 1usize << max_bits;
 
         // Write into the uninitialised tail (`spare_capacity_mut`) and only
         // `set_len` after the fill completes, avoiding the redundant
@@ -815,7 +789,12 @@ impl HuffmanTable {
         // per-symbol code-length array is built. `sym_off[w]` is the start
         // index of the weight-`w` run inside `sorted`; weight 0 comes first
         // and is skipped by the fill below.
-        let mut sorted = [0u8; 256];
+        //
+        // Not zeroed, as upstream's `symbols`: the counts were taken from the
+        // same weights the sort places, so the sort writes every position
+        // below their total exactly once, and the fill reads only positions
+        // inside its own groups.
+        let mut sorted = [core::mem::MaybeUninit::<u8>::uninit(); 256];
         let mut sym_off = [0usize; 16];
         let mut acc = 0usize;
         let mut weight_counts = self.weight_rank_count;
@@ -826,6 +805,11 @@ impl HuffmanTable {
             *off = acc;
             acc += count as usize;
         }
+        debug_assert_eq!(
+            acc,
+            self.weights.len() + 1,
+            "weight counts match the weights"
+        );
         #[cfg(not(target_pointer_width = "64"))]
         {
             // With a 32-bit word each lane register below is a register
@@ -836,13 +820,17 @@ impl HuffmanTable {
                 let g = usize::from(w & 0xF);
                 // SAFETY: at most 256 symbols in all, so every cursor read
                 // stays below 256; `sorted` holds 256.
-                unsafe { *sorted.get_unchecked_mut(cursor[g]) = symbol as u8 };
+                unsafe { sorted.get_unchecked_mut(cursor[g]).write(symbol as u8) };
                 cursor[g] += 1;
             }
             // The inferred last symbol is the highest, so it closes its group.
             let g = usize::from(self.last_weight & 0xF);
             // SAFETY: as above.
-            unsafe { *sorted.get_unchecked_mut(cursor[g]) = self.weights.len() as u8 };
+            unsafe {
+                sorted
+                    .get_unchecked_mut(cursor[g])
+                    .write(self.weights.len() as u8)
+            };
         }
         #[cfg(target_pointer_width = "64")]
         {
@@ -874,7 +862,7 @@ impl HuffmanTable {
                     let lanes = core::hint::select_unpredictable(in_hi, hi, lo);
                     let pos = (lanes.wrapping_shr(shift) & 0xFF) as usize;
                     // SAFETY: `pos < 256` (see above), `sorted` holds 256.
-                    unsafe { *sorted.get_unchecked_mut(pos) = $symbol as u8 };
+                    unsafe { sorted.get_unchecked_mut(pos).write($symbol as u8) };
                     (1u64.wrapping_shl(shift), in_hi)
                 }};
             }
@@ -890,19 +878,24 @@ impl HuffmanTable {
             let _ = place!(self.last_weight, n);
         }
 
-        // `filled` re-proves full [0, table_size) coverage in release builds
-        // before `set_len` exposes the entries.
-        let mut filled = 0usize;
-        for len in 1..=max_bits {
-            let count = self.bit_ranks[len as usize] as usize;
+        // Fill one weight group after another from the table start, as
+        // upstream zstd's `HUF_readDTableX1_wksp`: weight 1 (the longest code)
+        // first, each weight's runs `(1 << w) >> 1` slots long. The groups
+        // partition [0, table_size) (the weights' shares sum to it), so every
+        // slot is written once; upstream likewise skips the pre-zero. `u`
+        // re-proves the full coverage in release builds before `set_len`
+        // exposes the entries.
+        let mut u = 0usize;
+        for w in 1..=max_bits {
+            let count = weight_counts[w as usize] as usize;
             if count == 0 {
                 continue;
             }
-            let run_len = 1usize << (max_bits - len);
-            let grp = sym_off[(max_bits + 1 - len) as usize];
-            let mut u = rank_start[len as usize];
+            let len = max_bits + 1 - w;
+            let run_len = 1usize << (w - 1);
+            let grp = sym_off[w as usize];
             // Release-mode bound for the whole group's run of writes (a register
-            // compare): a `bit_ranks`/weights desync must fail loudly, not OOB.
+            // compare): a counts/weights desync must fail loudly, not OOB.
             assert!(
                 u + count * run_len <= table_size,
                 "huffman length-{len} group [{u}, +{}) escapes table {table_size}",
@@ -912,16 +905,18 @@ impl HuffmanTable {
             // broadcasts it into four `u16` lanes of a 64-bit store.
             macro_rules! packed64 {
                 ($s:expr) => {{
-                    let symbol = unsafe { *sorted.get_unchecked(grp + $s) };
+                    // SAFETY: `grp + $s` lies inside this weight's group,
+                    // which the sort wrote in full (see `sorted`).
+                    let symbol = unsafe { sorted.get_unchecked(grp + $s).assume_init() };
                     let packed = u16::from(len) | (u16::from(symbol) << 8);
                     (packed, u64::from(packed) * 0x0001_0001_0001_0001)
                 }};
             }
             // SAFETY (all arms): the per-group assert bounds `[u, u + count*run_len)`
-            // inside the `reserve(table_size)` capacity; four `u16` are 8
-            // padding-free bytes, so each unaligned u64 store writes exactly four
-            // entries. `run_len` is a power of two, so the `>= 16` arm's 16-step
-            // covers the run exactly.
+            // inside the `reserve(table_size)` capacity; `u16` entries are
+            // padding-free, so each unaligned u64 store writes exactly four of
+            // them and each u128 store eight. `run_len` is a power of two, so the
+            // `>= 16` arm's 16-step covers the run exactly.
             match run_len {
                 1 => {
                     for s in 0..count {
@@ -947,13 +942,14 @@ impl HuffmanTable {
                         u += 4;
                     }
                 }
+                // Eight entries and up move sixteen bytes a store (one vector
+                // store on x86-64 and one pair store on aarch64), half the
+                // stores of upstream's eight-byte `MEM_write64`.
                 8 => {
                     for s in 0..count {
                         let (_, p64) = packed64!(s);
-                        unsafe {
-                            slots_ptr.add(u).cast::<u64>().write_unaligned(p64);
-                            slots_ptr.add(u + 4).cast::<u64>().write_unaligned(p64);
-                        }
+                        let p128 = u128::from(p64) | (u128::from(p64) << 64);
+                        unsafe { slots_ptr.add(u).cast::<u128>().write_unaligned(p128) };
                         u += 8;
                     }
                 }
@@ -968,22 +964,15 @@ impl HuffmanTable {
                     );
                     for s in 0..count {
                         let (_, p64) = packed64!(s);
+                        let p128 = u128::from(p64) | (u128::from(p64) << 64);
                         let mut off = 0usize;
                         while off < run_len {
                             unsafe {
-                                slots_ptr.add(u + off).cast::<u64>().write_unaligned(p64);
-                                slots_ptr
-                                    .add(u + off + 4)
-                                    .cast::<u64>()
-                                    .write_unaligned(p64);
+                                slots_ptr.add(u + off).cast::<u128>().write_unaligned(p128);
                                 slots_ptr
                                     .add(u + off + 8)
-                                    .cast::<u64>()
-                                    .write_unaligned(p64);
-                                slots_ptr
-                                    .add(u + off + 12)
-                                    .cast::<u64>()
-                                    .write_unaligned(p64);
+                                    .cast::<u128>()
+                                    .write_unaligned(p128);
                             }
                             off += 16;
                         }
@@ -991,15 +980,14 @@ impl HuffmanTable {
                     }
                 }
             }
-            filled += count * run_len;
         }
 
-        // SAFETY: the rank walk partitions [0, table_size) (anchored by the
-        // `rank_start[0] == table_size` assert) and `filled` proves every slot in
-        // that range was written, so no uninitialised entry is exposed.
+        // SAFETY: the groups were written back to back from 0, each bounded by
+        // its assert, and `u` reaching `table_size` proves every slot in
+        // [0, table_size) was written, so no uninitialised entry is exposed.
         assert!(
-            filled == table_size,
-            "huffman table fill covered {filled} of {table_size} slots",
+            u == table_size,
+            "huffman table fill covered {u} of {table_size} slots",
         );
         unsafe {
             self.packed_decode.set_len(table_size);

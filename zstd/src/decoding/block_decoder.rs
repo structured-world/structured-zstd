@@ -131,6 +131,35 @@ fn write_literals_with<B: super::buffer_backend::BufferBackend, K: crate::cpu_ke
     })
 }
 
+/// Run `$body` with `$K` naming the kernel a raw block's copy takes under the
+/// tier `$kernel`: the scalar tier stays portable, 32-bit x86's
+/// `CpuKernelTag::Avx2RawLoop` copies by `RawBlockAvx2Kernel`, and every
+/// other tier by the build's baseline and libc. One match on the tier, each
+/// arm its own monomorph, as the sequence and literals dispatch are.
+macro_rules! with_raw_copy_kernel {
+    ($kernel:expr, $K:ident => $body:expr) => {
+        match $kernel {
+            crate::cpu_kernel::CpuKernelTag::Scalar => {
+                type $K = crate::cpu_kernel::ScalarKernel;
+                $body
+            }
+            #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+            crate::cpu_kernel::CpuKernelTag::Avx2RawLoop => {
+                type $K = crate::cpu_kernel::RawBlockAvx2Kernel;
+                $body
+            }
+            // Every other tier; a build that carries the scalar tier alone has
+            // none, and the arm is then unreachable.
+            #[allow(unreachable_patterns)]
+            _ => {
+                type $K = crate::cpu_kernel::BaselineKernel;
+                $body
+            }
+        }
+    };
+}
+pub(crate) use with_raw_copy_kernel;
+
 /// Create a new [BlockDecoder], detecting the CPU kernel. Detection belongs at
 /// the decoder's entry, so the decode paths take [`with_kernel`] instead; this
 /// is for callers that decode a block in isolation.
@@ -231,14 +260,8 @@ impl BlockDecoder {
                 // grow on demand and always succeed.
                 let parts = workspace.split();
                 block_fits_the_maximum(header, parts.buffer.block_maximum())?;
-                // One copy per block, under the kernel a literals-only block
-                // takes: the scalar tier stays portable.
-                let pushed = if self.kernel == CpuKernelTag::Scalar {
-                    parts.buffer.try_push::<ScalarKernel>(payload)
-                } else {
-                    parts.buffer.try_push::<BaselineKernel>(payload)
-                };
-                pushed
+                // One copy per block, under the raw-copy kernel of the tier.
+                with_raw_copy_kernel!(self.kernel, K => parts.buffer.try_push::<K>(payload))
                     .map_err(|_| DecodeBlockContentError::BackendOverflow { step: block_type })?;
                 *source = tail;
                 self.internal_state = State::ReadyToDecodeNextHeader;

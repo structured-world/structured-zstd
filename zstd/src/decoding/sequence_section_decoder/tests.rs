@@ -82,7 +82,7 @@ fn predefined_fse_caches_match_rebuild_output() {
             &Vec::from(&OFFSET_DEFAULT_DISTRIBUTION[..]),
         )
         .unwrap();
-    of_rebuild.enrich_for_offsets();
+    of_rebuild.enrich_with_packed_seq_meta(&OF_META);
     let of_rebuild_share = compute_offsets_long_share(&of_rebuild);
     let (of_cached, of_cached_share) = predefined_of_table();
     assert_eq!(of_rebuild.accuracy_log, of_cached.accuracy_log);
@@ -107,6 +107,17 @@ fn predefined_fse_caches_match_rebuild_output() {
             a.num_additional_bits, b.num_additional_bits,
             "OF entry {i} num_additional_bits mismatch"
         );
+    }
+}
+
+/// The offset meta shares the packed layout of the length meta: every code's
+/// baseline `1 << c` must come back whole, including the 31-bit one that a
+/// 24-bit baseline field would truncate, with `c` extra bits.
+#[test]
+fn offset_meta_unpacks_every_code_whole() {
+    for (code, &m) in OF_META.iter().enumerate() {
+        assert_eq!(m as u32, 1u32 << code, "OF code {code} baseline");
+        assert_eq!((m >> 32) as u8, code as u8, "OF code {code} extra bits");
     }
 }
 
@@ -139,12 +150,41 @@ fn test_ll_default() {
     assert!(table.decode()[59].new_state == 32);
 }
 
+/// The packed code table puts the baseline in the low word and the extra-bit
+/// count in the high one, the layout the sequence loop unpacks; run here at
+/// run time, as the const tables only evaluate it in the compiler.
+#[test]
+fn pack_code_meta_packs_baseline_low_and_extra_bits_high() {
+    let packed = pack_code_meta(&[0, 3, 0x1_0000], &[0, 1, 16]);
+    assert_eq!(packed, [0, 3 | (1 << 32), 0x1_0000 | (16 << 32)]);
+    // Literal-length code 16: baseline 16, one extra bit.
+    assert_eq!(LL_META[16], 16 | (1 << 32));
+}
+
+/// The share read from the normalized counts equals the walk over the built
+/// table, including a less-than-one (-1) long code, which owns one state.
+#[test]
+fn long_share_from_counts_matches_the_table_walk() {
+    use crate::fse::SeqFSETable;
+    // Log 5 = 32 states: code 0 takes 29, code 23 two, code 24 one (-1).
+    let mut probs = alloc::vec![0i32; 25];
+    probs[0] = 29;
+    probs[23] = 2;
+    probs[24] = -1;
+    let mut table = SeqFSETable::new(MAX_OFFSET_CODE);
+    table.build_from_probabilities(5, &probs).unwrap();
+    table.enrich_with_packed_seq_meta(&OF_META);
+    // Three long states, scaled from 32 states to the 256-state reference.
+    assert_eq!(offsets_long_share_from_counts(&table), 3 << 3);
+    assert_eq!(compute_offsets_long_share(&table), 3 << 3);
+}
+
 #[cfg(test)]
 mod offsets_long_share_tests {
     use super::super::compute_offsets_long_share;
 
     /// Construct a synthetic offsets [`SeqFSETable`] with the given
-    /// offset code per entry. Mirrors the post-`enrich_for_offsets`
+    /// offset code per entry. Mirrors the offset-meta-enriched
     /// shape used by `compute_offsets_long_share`: each entry's
     /// `num_additional_bits` holds the code (== source byte for
     /// `code < 32`, the only range this helper reads).

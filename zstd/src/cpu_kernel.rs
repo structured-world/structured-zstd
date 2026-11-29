@@ -419,6 +419,17 @@ pub trait CpuKernel: Copy + 'static {
     unsafe fn copy16(src: *const u8, dst: *mut u8) {
         unsafe { crate::decoding::simd_copy::copy16_portable(src, dst) }
     }
+
+    /// Copy exactly `len` bytes, at least a raw block's worth (2 KiB and up),
+    /// with no overshoot: libc's `memcpy` unless a tier copies faster itself.
+    ///
+    /// # Safety
+    /// `src` readable and `dst` writable for `len` bytes, `len >= 33`; the
+    /// regions do not overlap; the running CPU supports this kernel's tier.
+    #[inline(always)]
+    unsafe fn copy_bulk(src: *const u8, dst: *mut u8, len: usize) {
+        unsafe { dst.copy_from_nonoverlapping(src, len) }
+    }
 }
 
 /// Copies at the build's baseline vector (SSE2 where the target guarantees it,
@@ -628,6 +639,62 @@ impl CpuKernel for Avx2Kernel {
     unsafe fn copy16(src: *const u8, dst: *mut u8) {
         // SAFETY: as above.
         unsafe { crate::decoding::simd_copy::copy_sse2(src, dst, 16) }
+    }
+}
+
+/// The AVX2 tier as a raw block's copy takes it on 32-bit x86: every method
+/// is [`Avx2Kernel`]'s except [`CpuKernel::copy_bulk`], which copies up to
+/// 16 KiB itself. 32-bit glibc's `memcpy` runs in SSE2/SSSE3 bodies: a 10 KiB
+/// copy took 1.2-1.5x this loop's time on Intel and Zen 3 hosts, and 2-3x on
+/// Zen 4 depending on where its buffers sat (hosted EPYC 9V74 runners). Only
+/// raw blocks take it, and only where [`detect_raw_copy_by_avx2`] answers yes
+/// (on AMD): the other bulk copies of a compressed frame stay with
+/// libc, whose path beat the loop there (z000033 on Broadwell, +1.0% decode
+/// time with the loop up to 16 KiB, +2.6% at every length).
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+#[derive(Copy, Clone, Default)]
+pub(crate) struct RawBlockAvx2Kernel;
+
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+impl CpuKernel for RawBlockAvx2Kernel {
+    #[inline(always)]
+    fn mask_lower_bits(value: u64, n: u8) -> u64 {
+        Avx2Kernel::mask_lower_bits(value, n)
+    }
+
+    const COPY_CHUNK: usize = Avx2Kernel::COPY_CHUNK;
+
+    #[inline(always)]
+    unsafe fn copy_chunks(src: *const u8, dst: *mut u8, len: usize) {
+        // SAFETY: selected only where the AVX2 tier is.
+        unsafe { Avx2Kernel::copy_chunks(src, dst, len) }
+    }
+
+    const STEP_CHUNK: usize = Avx2Kernel::STEP_CHUNK;
+
+    #[inline(always)]
+    unsafe fn copy_step(src: *const u8, dst: *mut u8, len: usize) {
+        // SAFETY: as above.
+        unsafe { Avx2Kernel::copy_step(src, dst, len) }
+    }
+
+    #[inline(always)]
+    unsafe fn copy16(src: *const u8, dst: *mut u8) {
+        // SAFETY: as above.
+        unsafe { Avx2Kernel::copy16(src, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn copy_bulk(src: *const u8, dst: *mut u8, len: usize) {
+        const AVX2_BULK_MAX: usize = 16 * 1024;
+        if len <= AVX2_BULK_MAX {
+            // SAFETY: selected only where the AVX2 tier is; `len >= 33` is
+            // the method's contract.
+            unsafe { crate::decoding::simd_copy::copy_exact_avx2(src, dst, len) }
+        } else {
+            // SAFETY: the method's contract.
+            unsafe { dst.copy_from_nonoverlapping(src, len) }
+        }
     }
 }
 
@@ -854,6 +921,11 @@ pub(crate) enum CpuKernelTag {
         feature = "kernel-avx2"
     ))]
     Avx2,
+    /// The 32-bit AVX2 tier on a CPU whose raw blocks copy faster by
+    /// [`RawBlockAvx2Kernel`] than by libc (see [`raw_copy_loop_wins`]):
+    /// every path runs [`Avx2Kernel`]'s monomorph except a raw block's copy.
+    #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+    Avx2RawLoop,
     #[cfg(all(target_arch = "x86_64", feature = "kernel-vbmi2"))]
     Vbmi2,
     #[cfg(all(target_arch = "aarch64", feature = "kernel-neon"))]
@@ -901,6 +973,9 @@ pub(crate) fn supported_kernels_for_tests() -> alloc::vec::Vec<CpuKernelTag> {
     ))]
     if std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("avx2") {
         kernels.push(CpuKernelTag::Avx2);
+        // Runs on every AVX2 CPU; the vendor only decides whether it is chosen.
+        #[cfg(target_arch = "x86")]
+        kernels.push(CpuKernelTag::Avx2RawLoop);
     }
     #[cfg(all(target_arch = "aarch64", feature = "kernel-neon"))]
     kernels.push(CpuKernelTag::Neon);
@@ -965,7 +1040,7 @@ fn detect_cpu_kernel_uncached() -> CpuKernelTag {
                 // one more sequence decoder for a CPU no vendor ships.
                 #[cfg(feature = "kernel-avx2")]
                 if bmi2 && cpu_allows(CpuLevel::Avx2) && is_x86_feature_detected!("avx2") {
-                    return CpuKernelTag::Avx2;
+                    return avx2_tier_x86();
                 }
                 if bmi2 {
                     return CpuKernelTag::Bmi2;
@@ -1025,7 +1100,7 @@ pub(crate) fn detect_cpu_kernel() -> CpuKernelTag {
         let bmi2 = cpu_allows(CpuLevel::Bmi2) && cfg!(target_feature = "bmi2");
         #[cfg(feature = "kernel-avx2")]
         if bmi2 && cpu_allows(CpuLevel::Avx2) && cfg!(target_feature = "avx2") {
-            return CpuKernelTag::Avx2;
+            return avx2_tier_x86();
         }
         if bmi2 {
             return CpuKernelTag::Bmi2;
@@ -1077,6 +1152,31 @@ pub(crate) fn detect_far_copy_by_string_moves() -> bool {
 #[cfg(all(target_arch = "x86_64", feature = "kernel-avx2", not(feature = "std")))]
 pub(crate) fn detect_far_copy_by_string_moves() -> bool {
     cfg!(target_feature = "ermsb") && string_moves_win_far_copies()
+}
+
+/// Whether a raw block's copy on 32-bit x86 under the AVX2 tier goes by
+/// [`RawBlockAvx2Kernel`] rather than the baseline copies and libc: on AMD.
+/// Asked once, by the tier's detection, which then names
+/// [`CpuKernelTag::Avx2RawLoop`]; no decode path asks it.
+///
+/// Same-host A/B on hosted runners, i686 dashboard shard, our decode time with
+/// the kernel against without: small-10k-random -18..-21% and small-1k-random
+/// -8..-10% on Zen 3 and Zen 4 (EPYC 7763, 9V74), whose 32-bit libc copy fell
+/// into a slow mode at most buffer placements; +3.6..+7% on both cells on
+/// Granite Rapids (Xeon 6975P, 6973P). Other vendors keep the baseline copies.
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+fn raw_copy_loop_wins() -> bool {
+    cpu_vendor() == CpuVendor::Amd
+}
+
+/// The 32-bit AVX2 tier for this CPU, once AVX2 and BMI2 are confirmed.
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+fn avx2_tier_x86() -> CpuKernelTag {
+    if raw_copy_loop_wins() {
+        CpuKernelTag::Avx2RawLoop
+    } else {
+        CpuKernelTag::Avx2
+    }
 }
 
 /// Whether the AVX2 sequence loop holds its FSE entries as words, their
@@ -1137,7 +1237,10 @@ fn display_model(eax: u32) -> u32 {
 }
 
 /// The CPU's vendor, from the CPUID leaf 0 vendor string.
-#[cfg(all(target_arch = "x86_64", feature = "kernel-avx2"))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    feature = "kernel-avx2"
+))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CpuVendor {
     Intel,
@@ -1176,7 +1279,37 @@ fn cpuid(leaf: u32) -> [u32; 4] {
     [eax, ebx as u32, ecx, edx]
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "kernel-avx2"))]
+/// EAX, EBX, ECX and EDX of CPUID `leaf` (subleaf 0), on 32-bit x86. The
+/// AVX2 tier is selected only on a CPU that has CPUID, so this runs only
+/// where it exists.
+#[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+fn cpuid(leaf: u32) -> [u32; 4] {
+    let eax: u32;
+    let ebx: u32;
+    let ecx: u32;
+    let edx: u32;
+    // SAFETY: called only once the AVX2 tier was detected, so the CPU has
+    // CPUID, which writes only EAX-EDX. EBX may be reserved by the compiler,
+    // so it is swapped through a scratch register as on x86_64.
+    unsafe {
+        core::arch::asm!(
+            "mov {ebx}, ebx",
+            "cpuid",
+            "xchg {ebx}, ebx",
+            ebx = out(reg) ebx,
+            inout("eax") leaf => eax,
+            inout("ecx") 0u32 => ecx,
+            out("edx") edx,
+            options(nostack, preserves_flags),
+        );
+    }
+    [eax, ebx, ecx, edx]
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    feature = "kernel-avx2"
+))]
 fn cpu_vendor() -> CpuVendor {
     let [_, ebx, ecx, edx] = cpuid(0);
     vendor_from_cpuid(ebx, edx, ecx)
@@ -1184,7 +1317,10 @@ fn cpu_vendor() -> CpuVendor {
 
 /// The vendor named by CPUID leaf 0's vendor string, its three words in EBX,
 /// EDX, ECX order.
-#[cfg(all(target_arch = "x86_64", feature = "kernel-avx2"))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    feature = "kernel-avx2"
+))]
 fn vendor_from_cpuid(ebx: u32, edx: u32, ecx: u32) -> CpuVendor {
     match (ebx, edx, ecx) {
         // "Genu" "ineI" "ntel"
@@ -1255,6 +1391,9 @@ impl CpuKernelTag {
                 feature = "kernel-avx2"
             ))]
             CpuKernelTag::Avx2 => "avx2",
+            // The same instruction tier; the dashboard parses tier names only.
+            #[cfg(all(target_arch = "x86", feature = "kernel-avx2"))]
+            CpuKernelTag::Avx2RawLoop => "avx2",
             #[cfg(all(target_arch = "x86_64", feature = "kernel-vbmi2"))]
             CpuKernelTag::Vbmi2 => "vbmi2",
             #[cfg(all(target_arch = "aarch64", feature = "kernel-neon"))]
