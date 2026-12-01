@@ -64,6 +64,10 @@ pub(crate) struct EncoderDictionaryParts {
     /// compressor that indexes it and attached by reference by the rest
     /// (upstream `cdict->matchState`).
     pub(crate) index: crate::encoding::dict_attach::DictIndex,
+    /// The frame parameters resolved for the dictionary by the first
+    /// compressor that used it, for the next one at the same level and size
+    /// (upstream keeps them in the CDict, `cdict->matchState.cParams`).
+    pub(crate) frame_params: crate::encoding::levels::config::SharedDictParams,
 }
 
 impl core::ops::Deref for EncoderDictionaryParts {
@@ -90,6 +94,7 @@ impl EncoderDictionary {
                 dictionary,
                 entropy,
                 index: crate::encoding::dict_attach::DictIndex::default(),
+                frame_params: Default::default(),
             }),
             serialized_len,
             prepared_at_level: false,
@@ -209,7 +214,8 @@ impl EncoderDictionary {
 
     /// Heap bytes the prepared dictionary holds: the shared allocation itself,
     /// the parsed dictionary's content and tables, the entropy tables it
-    /// seeds, and the match-finder tables compressors built over it and left
+    /// seeds, the frame parameters a compressor resolved for it, and the
+    /// match-finder tables compressors built over it and left
     /// with it once no compressor holds them any more (one a compressor still
     /// holds is in that compressor's own size). Clones share all of it, so
     /// this counts once however many compressors the dictionary is attached
@@ -228,6 +234,7 @@ impl EncoderDictionary {
             + self.inner.dictionary.heap_bytes()
             + self.inner.entropy.heap_size()
             + self.inner.index.heap_size()
+            + self.inner.frame_params.slot_heap_size()
     }
 
     /// Upper bound on [`Self::heap_size`] for a dictionary prepared from a
@@ -1559,9 +1566,13 @@ pub(crate) fn resolve_frame_params(
     overrides: &crate::encoding::parameters::ParamOverrides,
 ) -> crate::encoding::levels::config::FrameParams {
     match dictionary {
-        Some(dict) if !dict.inner.dict_content.is_empty() => {
-            memo.resolve(level, hint, dict.sizes(), overrides)
-        }
+        Some(dict) if !dict.inner.dict_content.is_empty() => memo.resolve_shared(
+            &dict.inner.frame_params,
+            level,
+            hint,
+            dict.sizes(),
+            overrides,
+        ),
         _ => {
             let params = crate::encoding::levels::config::resolve_level_params(level, hint);
             crate::encoding::levels::config::FrameParams {
@@ -3067,12 +3078,21 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
             // is applied separately and should not force larger matcher sizing.
             self.state.matcher.set_source_size_hint(size_hint);
         }
-        // Hand the matcher the dictionary's sizes so the frame runs the CDict's
-        // cParams tier and sizes its dictionary tables from the content. Set
-        // before `reset` (which consumes it) and only when a dictionary will
-        // actually be primed.
-        if use_dictionary_state && let Some(dict) = attached(&self.dictionary) {
+        // A dictionary frame runs the CDict's cParams (upstream
+        // `ZSTD_resetCCtx_usingCDict`), resolved once, here, and handed to the
+        // built-in matcher's reset with the dictionary's sizes, which the
+        // matcher also sizes its dictionary tables from. Set before `reset`
+        // (which consumes both) and only when a dictionary will actually be
+        // primed.
+        let dict_frame = (use_dictionary_state && attached(&self.dictionary).is_some())
+            .then(|| self.resolve_frame_params(initial_size_hint, true));
+        if let Some(frame) = dict_frame
+            && let Some(dict) = attached(&self.dictionary)
+        {
             self.state.matcher.set_dictionary_size_hint(dict.sizes());
+            if let Some(driver) = self.state.matcher.builtin_driver() {
+                driver.set_dict_frame_params(frame);
+            }
         }
         // Clearing buffers to allow re-using of the compressor
         let block_target = self.block_ceiling();
@@ -3105,24 +3125,10 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         // gates disagree with the matcher's actual parse on small frames (the
         // gate would think btlazy2 and skip the HUF table-log search the btultra
         // frame runs, costing a few bytes on small literal sections).
-        // A dictionary frame runs the CDict's strategy (upstream
-        // `ZSTD_resetCCtx_usingCDict`), so resolve through the same
-        // dictionary-aware path the matcher's reset took.
-        // The built-in matcher's reset has just resolved a dictionary frame
-        // with these inputs; any other frame is resolved here.
-        let resolved = self
-            .state
-            .matcher
-            .builtin_driver()
-            .and_then(|driver| driver.dict_frame_params().copied());
-        let params = match resolved {
-            Some(frame) => {
-                debug_assert!(
-                    frame == self.resolve_frame_params(initial_size_hint, use_dictionary_state),
-                    "the matcher resolved the dictionary frame differently from the encoder"
-                );
-                frame
-            }
+        // A dictionary frame runs the CDict's strategy, resolved above and
+        // handed to the matcher's reset; any other frame is resolved here.
+        let params = match dict_frame {
+            Some(frame) => frame,
             None => self.resolve_frame_params(initial_size_hint, use_dictionary_state),
         };
         self.sync_effective_strategy(&params);

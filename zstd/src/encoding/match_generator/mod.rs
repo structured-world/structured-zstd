@@ -428,8 +428,7 @@ pub struct MatchGeneratorDriver {
     reset_size_log: Option<u8>,
     /// The resolution of the dictionary frame the last reset prepared, `None`
     /// without a dictionary: how the frame uses its dictionary, read by every
-    /// backend's layout and prime, and the frame's gates, which the encoder
-    /// reads here rather than resolving the frame a second time.
+    /// backend's layout and prime.
     dict_frame: Option<crate::encoding::levels::config::FrameParams>,
     // Hint-resolved matcher shape from the last `reset`: the [`LevelParams`], the
     // active backend's applied Dfast/Row hash-table width (`0` for HC/Fast), the
@@ -447,6 +446,10 @@ pub struct MatchGeneratorDriver {
     /// The last dictionary frame's resolved params, which the next frame of
     /// the same dictionary and source size reuses.
     dict_params: crate::encoding::levels::config::DictParamsMemo,
+    /// The next dictionary frame's params as the encoder resolved them (set
+    /// via [`Self::set_dict_frame_params`], consumed on reset), so the frame
+    /// is resolved once rather than by the encoder and again here.
+    resolved_dict_frame: Option<crate::encoding::levels::config::FrameParams>,
     // One-shot borrowed block range `[start, end)` staged by the borrowed
     // Fast frame path (`set_borrowed_block`) for the NEXT
     // `start_matching` / `skip_matching_with_hint`. `Some` routes that
@@ -821,6 +824,7 @@ impl MatchGeneratorDriver {
             reset_shape: None,
             dict_reach_log: None,
             dict_params: Default::default(),
+            resolved_dict_frame: None,
             dictionary_retained_budget: 0,
             source_size_hint: None,
             dictionary_size_hint: None,
@@ -1333,13 +1337,15 @@ impl MatchGeneratorDriver {
         self.dict_frame.as_ref().and_then(|frame| frame.dict_use)
     }
 
-    /// The resolution of the dictionary frame the last reset prepared, `None`
-    /// when it has no dictionary.
+    /// Hand the next reset the dictionary frame's params the encoder has
+    /// resolved for the same level, source size, dictionary and knobs it
+    /// hinted, so the reset takes them instead of resolving them again.
     #[inline]
-    pub(crate) fn dict_frame_params(
-        &self,
-    ) -> Option<&crate::encoding::levels::config::FrameParams> {
-        self.dict_frame.as_ref()
+    pub(crate) fn set_dict_frame_params(
+        &mut self,
+        frame: crate::encoding::levels::config::FrameParams,
+    ) {
+        self.resolved_dict_frame = Some(frame);
     }
 
     /// [`Self::dict_attached`] for the frame the last reset prepared.
@@ -1540,8 +1546,20 @@ impl Matcher for MatchGeneratorDriver {
         let overrides = self.param_overrides.unwrap_or_default();
         // Every backend attaches, copies or loads the dictionary as this
         // resolution says; the prime that follows reads the same field.
-        self.dict_frame =
-            dict_hint.map(|sizes| self.dict_params.resolve(level, hint, sizes, &overrides));
+        let resolved = self.resolved_dict_frame.take();
+        self.dict_frame = dict_hint.map(|sizes| match resolved {
+            Some(frame) => {
+                debug_assert!(
+                    frame
+                        == crate::encoding::levels::config::resolve_level_params_with_dict(
+                            level, hint, sizes, &overrides
+                        ),
+                    "the encoder resolved the dictionary frame differently from the matcher"
+                );
+                frame
+            }
+            None => self.dict_params.resolve(level, hint, sizes, &overrides),
+        });
         let (params, dict_plan, dict_use, dict_tables) = match self.dict_frame {
             Some(frame) => (
                 frame.params,

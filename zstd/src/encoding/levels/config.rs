@@ -1169,9 +1169,15 @@ pub(crate) fn resolve_level_params_with_dict(
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DictParamsMemo(Option<(DictParamsKey, FrameParams)>);
 
+/// The answer a prepared dictionary keeps for every compressor it is attached
+/// to, as upstream's CDict keeps the cParams it was built with: a compressor
+/// built for one frame finds it there instead of resolving it again.
+pub(crate) type SharedDictParams =
+    crate::encoding::dict_attach::PublishOnce<(DictParamsKey, FrameParams)>;
+
 /// Everything [`resolve_level_params_with_dict`] reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct DictParamsKey {
+pub(crate) struct DictParamsKey {
     level: CompressionLevel,
     source_size: Option<u64>,
     sizes: crate::encoding::DictionarySizes,
@@ -1201,6 +1207,40 @@ impl DictParamsMemo {
         }
         let answer = resolve_level_params_with_dict(level, source_size, sizes, overrides);
         self.0 = Some((key, answer));
+        answer
+    }
+
+    /// [`Self::resolve`], also asking the answer the dictionary keeps before
+    /// resolving, and leaving it there for the next compressor when the
+    /// dictionary keeps none yet.
+    pub(crate) fn resolve_shared(
+        &mut self,
+        shared: &SharedDictParams,
+        level: CompressionLevel,
+        source_size: Option<u64>,
+        sizes: crate::encoding::DictionarySizes,
+        overrides: &crate::encoding::parameters::ParamOverrides,
+    ) -> FrameParams {
+        let key = DictParamsKey {
+            level,
+            source_size,
+            sizes,
+            overrides: *overrides,
+        };
+        if let Some((last, answer)) = &self.0
+            && *last == key
+        {
+            return *answer;
+        }
+        if let Some(&(kept, answer)) = shared.get()
+            && kept == key
+        {
+            self.0 = Some((key, answer));
+            return answer;
+        }
+        let answer = resolve_level_params_with_dict(level, source_size, sizes, overrides);
+        self.0 = Some((key, answer));
+        shared.publish_with(|| Some((key, answer)));
         answer
     }
 }

@@ -1093,10 +1093,23 @@ impl<M: Matcher> CompressionContext<M> {
             !matches!(self.compression_level, CompressionLevel::Uncompressed)
                 && self.state.matcher.supports_dictionary_priming()
                 && self.dictionary.is_some();
-        // The dictionary sizes select the CDict cParams tier (consumed inside
-        // `reset`), so hand them over BEFORE reset.
+        // The frame's parameters, resolved once here: a dictionary frame's are
+        // handed to the built-in matcher's reset with the dictionary sizes
+        // (both consumed inside `reset`, so set BEFORE it), and every frame's
+        // drive the gates below.
+        let hint = self.pledged_content_size.or(self.source_size_hint);
+        let params = crate::encoding::frame_compressor::resolve_frame_params(
+            &mut self.dict_params,
+            self.compression_level,
+            hint,
+            self.dictionary.as_ref().filter(|_| use_dictionary_state),
+            &self.tuning.overrides,
+        );
         if use_dictionary_state && let Some(dict) = self.dictionary.as_ref() {
             self.state.matcher.set_dictionary_size_hint(dict.sizes());
+            if let Some(driver) = self.state.matcher.builtin_driver() {
+                driver.set_dict_frame_params(params);
+            }
         }
         // The matcher resolves the frame from the LAST hint it was handed, so
         // re-forward the authoritative size (`pledge.or(advisory)`, the same
@@ -1133,14 +1146,6 @@ impl<M: Matcher> CompressionContext<M> {
         // pre-splitter and the dictionary load below agree with the parse.
         // Mirrors `FrameCompressor::compress` and keeps both entry points
         // byte-equivalent.
-        let hint = self.pledged_content_size.or(self.source_size_hint);
-        let params = crate::encoding::frame_compressor::resolve_frame_params(
-            &mut self.dict_params,
-            self.compression_level,
-            hint,
-            self.dictionary.as_ref().filter(|_| use_dictionary_state),
-            &self.tuning.overrides,
-        );
         crate::encoding::frame_compressor::sync_effective_strategy(
             &mut self.state,
             self.compression_level,

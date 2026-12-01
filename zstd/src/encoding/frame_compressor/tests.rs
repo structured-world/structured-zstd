@@ -1680,10 +1680,11 @@ fn a_prepared_dictionary_reports_the_tables_left_with_it() {
             FrameCompressor::new(super::CompressionLevel::from_level(number));
         compressor.set_encoder_dictionary(shared.clone()).unwrap();
         compressor.compress_independent_frame(&small);
-        // Held by the compressor: the dictionary adds its slot alone.
+        // Held by the compressor: the dictionary adds its slots alone, the
+        // table's and the frame parameters'.
         let while_held = shared.heap_size() - prepared;
         assert!(
-            while_held < 256,
+            while_held < 1024,
             "level {number}: {while_held} bytes counted by the dictionary for a table \
              the compressor holds"
         );
