@@ -2,11 +2,12 @@
 //! one side, ours or libzstd's: the input cut as `train_loop_fastcover` cuts
 //! it, every sample one frame, `iters` passes. `rust` and `c` load the
 //! dictionary once into a reused context; `rust-fresh` and `c-fresh` prepare it
-//! once and build a fresh context per frame. A counter or a profile of one side
-//! holds only that loop.
+//! once and build a fresh context per frame that borrows it, and
+//! `rust-fresh-clone` hands each such context a clone. A counter or a profile
+//! of one side holds only that loop.
 //!
 //! Run: `cargo run --profile bench -p ffi-bench --example dict_samples_loop
-//!       -- <rust|c|rust-fresh|c-fresh> <level> <iters> <input> <dict>`
+//!       -- <rust|c|rust-fresh|rust-fresh-clone|c-fresh> <level> <iters> <input> <dict>`
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -59,6 +60,26 @@ fn main() {
             let mut out = Vec::new();
             for _ in 0..iters {
                 for sample in &samples {
+                    // Borrowed for the frame, as libzstd's prepared dictionary is.
+                    let mut cctx: FrameCompressor<&'static [u8], Vec<u8>, _, _> =
+                        FrameCompressor::new_with_dictionary(
+                            CompressionLevel::from_level(level),
+                            Some(&prepared),
+                        )
+                        .expect("dictionary should attach");
+                    cctx.compress_independent_frame_into(sample, &mut out);
+                    total += out.len() as u64;
+                }
+            }
+        }
+        // The same, the dictionary handed to each compressor by value: one
+        // reference count per frame.
+        "rust-fresh-clone" => {
+            use structured_zstd::encoding::{CompressionLevel, EncoderDictionary, FrameCompressor};
+            let prepared = EncoderDictionary::from_bytes(&dict).expect("dictionary should parse");
+            let mut out = Vec::new();
+            for _ in 0..iters {
+                for sample in &samples {
                     let mut cctx: FrameCompressor =
                         FrameCompressor::new(CompressionLevel::from_level(level));
                     cctx.set_encoder_dictionary(prepared.clone())
@@ -81,7 +102,7 @@ fn main() {
                 }
             }
         }
-        other => panic!("unknown side {other:?}: rust, c, rust-fresh or c-fresh"),
+        other => panic!("unknown side {other:?}: rust, c, rust-fresh, rust-fresh-clone or c-fresh"),
     }
     eprintln!(
         "{} samples x {iters} on {side}: {total} bytes",

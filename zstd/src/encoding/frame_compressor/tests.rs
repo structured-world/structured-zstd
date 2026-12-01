@@ -948,6 +948,44 @@ fn a_borrowed_dictionary_writes_the_frame_an_owned_one_writes() {
     }
 }
 
+/// The default compressor built over a borrowed prepared dictionary writes,
+/// through the one-shot entry point, the frames a compressor owning a clone
+/// writes, one fresh compressor per frame and at every level.
+#[test]
+fn default_compressor_over_a_borrowed_dictionary_writes_the_owned_frames() {
+    let dict_raw = include_bytes!("../../../dict_tests/dictionary");
+    let prepared = super::EncoderDictionary::from_bytes(dict_raw).expect("dict bytes should parse");
+    let payloads = [
+        b"tenant=demo table=orders op=put key=1 value=aaaaabbbbbcccccdddddeeeee\n".repeat(4),
+        b"tenant=demo table=users op=del key=7\n".repeat(30),
+    ];
+    for level in [
+        super::CompressionLevel::Fastest,
+        super::CompressionLevel::Default,
+        super::CompressionLevel::Level(12),
+        super::CompressionLevel::Level(19),
+    ] {
+        for payload in &payloads {
+            let mut owned: FrameCompressor = FrameCompressor::new(level);
+            owned.set_encoder_dictionary(prepared.clone()).unwrap();
+            let owned_frame = owned.compress_independent_frame(payload);
+
+            let mut borrowed: FrameCompressor<&'static [u8], Vec<u8>, _, _> =
+                FrameCompressor::new_with_dictionary(level, Some(&prepared)).unwrap();
+            let borrowed_frame = borrowed.compress_independent_frame(payload);
+            assert!(
+                borrowed_frame == owned_frame,
+                "{level:?}: a borrowed dictionary writes another frame"
+            );
+            assert_eq!(
+                borrowed.heap_size() + prepared.heap_size(),
+                owned.heap_size(),
+                "{level:?}: the borrowed dictionary is left out of the footprint"
+            );
+        }
+    }
+}
+
 #[test]
 fn set_encoder_dictionary_reattaches_prepared_dict_without_reparse() {
     let dict_raw = include_bytes!("../../../dict_tests/dictionary");

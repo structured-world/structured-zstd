@@ -2030,61 +2030,43 @@ impl<Rd: Read> OwnedBlockSource for ReaderBlockSource<Rd> {
 impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// Create a new `FrameCompressor`
     pub fn new(compression_level: CompressionLevel) -> Self {
-        Self {
-            uncompressed_data: None,
-            compressed_data: None,
+        Self::with_matcher(MatchGeneratorDriver::new(1024 * 128, 1), compression_level)
+    }
+}
+
+impl<R: Read, W: Write, D: DictionaryHold> FrameCompressor<R, W, MatchGeneratorDriver, D> {
+    /// A compressor that compresses every frame with `dictionary`, or with
+    /// none, held as given. A `&EncoderDictionary` is borrowed for the
+    /// compressor's lifetime, so a compressor built for one frame reads a
+    /// dictionary prepared once without taking a reference count on it, as
+    /// upstream zstd's `ZSTD_compress_usingCDict` reads its `CDict`.
+    ///
+    /// # Errors
+    /// As [`Self::set_encoder_dictionary`].
+    ///
+    /// # Examples
+    /// ```
+    /// use structured_zstd::encoding::{CompressionLevel, EncoderDictionary, FrameCompressor};
+    ///
+    /// let dictionary = EncoderDictionary::from_serialized_or_raw_content(b"shared history").unwrap();
+    /// for input in [&b"shared history, once more"[..], b"shared history, again"] {
+    ///     // A fresh compressor per frame; the dictionary is only borrowed.
+    ///     let mut compressor: FrameCompressor<&[u8], Vec<u8>, _, _> =
+    ///         FrameCompressor::new_with_dictionary(CompressionLevel::Default, Some(&dictionary))
+    ///             .unwrap();
+    ///     let frame = compressor.compress_independent_frame(input);
+    ///     assert!(!frame.is_empty());
+    /// }
+    /// ```
+    pub fn new_with_dictionary(
+        compression_level: CompressionLevel,
+        dictionary: Option<D>,
+    ) -> Result<Self, crate::decoding::errors::DictionaryDecodeError> {
+        Self::new_with_matcher_and_dictionary(
+            MatchGeneratorDriver::new(1024 * 128, 1),
             compression_level,
-            dictionary: None,
-            source_size_hint: None,
-            state: CompressState {
-                matcher: MatchGeneratorDriver::new(1024 * 128, 1),
-                sequence_capture: None,
-                copy_kernel: crate::encoding::fastpath::select_kernel(),
-                last_huff_table: None,
-                huf_repeat_valid: false,
-                huff_is_dictionary_seed: false,
-                huff_table_spare: None,
-                huff_weights: Default::default(),
-                seen_content: Default::default(),
-                fse_tables: FseTables::new(),
-                block_scratch: crate::encoding::blocks::CompressedBlockScratch::new(),
-                workspace: crate::encoding::workspace::Workspace::new(),
-                offset_hist: [1, 4, 8],
-                strategy_tag: crate::encoding::strategy::StrategyTag::for_compression_level(
-                    compression_level,
-                ),
-                split_strategy: crate::encoding::strategy::StrategyTag::for_compression_level(
-                    compression_level,
-                ),
-                pre_split: crate::encoding::levels::config::level_pre_split(compression_level)
-                    .map(|tier| tier as u8),
-                huf_optimal_search: true,
-                literal_compression_disabled: matches!(
-                    compression_level,
-                    crate::encoding::CompressionLevel::Level(n) if n < 0
-                ),
-                post_split_allowed: true,
-            },
-            magicless: false,
-            content_checksum: false,
-            pre_split_disabled: false,
-            dict_params: Default::default(),
-            content_size_flag: true,
-            dict_id_flag: true,
-            target_block_size: None,
-            max_block_size: None,
-            #[cfg(feature = "hash")]
-            hasher: XxHash64::with_seed(0),
-            #[cfg(feature = "lsm")]
-            frame_emit_info: None,
-            #[cfg(all(feature = "lsm", feature = "hash"))]
-            per_block_checksums_enabled: false,
-            #[cfg(all(feature = "lsm", feature = "hash"))]
-            block_checksums: None,
-            #[cfg(feature = "lsm")]
-            block_decompressed_sizes: alloc::vec::Vec::new(),
-            tuning: FrameTuning::default(),
-        }
+            dictionary,
+        )
     }
 
     /// Ask `producer` for each block's parse in place of the built-in
@@ -2153,7 +2135,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             gate_target_length(
                 self.compression_level,
                 &self.tuning,
-                self.dictionary.as_ref().filter(|_| with_dictionary),
+                attached(&self.dictionary).filter(|_| with_dictionary),
             ),
             self.tuning.literal_compression,
         );
@@ -2199,9 +2181,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             // `input_len`. A large attached dictionary plus an otherwise-allowed
             // input can exceed the `u32` floor the kernel asserts — fall back to
             // the owned (copy) path in that case.
-            let fits_u32 = self
-                .dictionary
-                .as_ref()
+            let fits_u32 = attached(&self.dictionary)
                 .and_then(|dict| dict.inner.dict_content.len().checked_add(input_len))
                 .is_some_and(|virtual_len| virtual_len <= u32::MAX as usize);
             if !fits_u32 {
