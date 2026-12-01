@@ -437,10 +437,8 @@ impl<M: Matcher> CompressionContext<M> {
                 matcher,
                 sequence_capture: None,
                 copy_kernel: crate::encoding::fastpath::select_kernel(),
-                last_huff_table: None,
+                last_huff_table: crate::encoding::frame_compressor::LastHuffTable::Empty,
                 huf_repeat_valid: false,
-                huff_is_dictionary_seed: false,
-                huff_table_spare: None,
                 huff_weights: Default::default(),
                 seen_content: Default::default(),
                 fse_tables: FseTables::new(),
@@ -715,16 +713,7 @@ impl<M: Matcher> CompressionContext<M> {
     /// footprint through `ZSTD_sizeof_CCtx`.
     pub fn heap_size(&self) -> usize {
         let mut total = self.state.matcher.heap_size();
-        total += self
-            .state
-            .last_huff_table
-            .as_ref()
-            .map_or(0, |table| table.heap_size());
-        total += self
-            .state
-            .huff_table_spare
-            .as_ref()
-            .map_or(0, |table| table.heap_size());
+        total += self.state.last_huff_table.heap_size();
         // Kept between blocks and frames; see `FrameCompressor::heap_size`.
         total += self.state.huff_weights.heap_size();
         total += self.state.retained_scratch_heap_size();
@@ -1192,8 +1181,12 @@ impl<M: Matcher> CompressionContext<M> {
         // (upstream zstd `cdict->cBlockState`), or clear to defaults.
         if use_dictionary_state && let Some(dict) = self.dictionary.as_ref() {
             let cache = &dict.inner.entropy;
-            self.state.last_huff_table.clone_from(&cache.huff);
-            self.state.huf_repeat_valid = cache.huff_valid;
+            match &cache.huff {
+                Some(table) => self
+                    .state
+                    .seed_dictionary_huff_table(table, cache.huff_valid),
+                None => self.state.clear_huff_table(),
+            }
             self.state
                 .fse_tables
                 .ll_previous
@@ -1207,7 +1200,7 @@ impl<M: Matcher> CompressionContext<M> {
                 .of_previous
                 .clone_from(&cache.of_previous);
             self.state.matcher.seed_dictionary_entropy(
-                self.state.last_huff_table.as_ref(),
+                self.state.last_huff_table.get(),
                 cache
                     .ll_previous
                     .as_ref()
@@ -1222,8 +1215,7 @@ impl<M: Matcher> CompressionContext<M> {
                     .and_then(PreviousFseTable::distribution),
             );
         } else {
-            self.state.last_huff_table = None;
-            self.state.huf_repeat_valid = false;
+            self.state.clear_huff_table();
             self.state.fse_tables.ll_previous = None;
             self.state.fse_tables.ml_previous = None;
             self.state.fse_tables.of_previous = None;

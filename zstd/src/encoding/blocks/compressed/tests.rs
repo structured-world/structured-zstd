@@ -5,7 +5,7 @@ use super::{
     remember_last_used_tables,
 };
 use crate::encoding::frame_compressor::{
-    CompressState, FseTables, PreviousFseTable, SharedFseTable,
+    CompressState, FseTables, LastHuffTable, PreviousFseTable, SharedFseTable,
 };
 use crate::encoding::strategy::StrategyTag;
 use crate::encoding::workspace::{RegionVec, Workspace, region_bytes};
@@ -446,10 +446,10 @@ fn estimator_literals_section_mirrors_emit_for_short_inputs() {
                 matcher: EntropyOnlyMatcher,
                 sequence_capture: None,
                 copy_kernel: crate::encoding::fastpath::select_kernel(),
-                last_huff_table: seed_table.clone(),
+                last_huff_table: seed_table
+                    .clone()
+                    .map_or(LastHuffTable::Empty, LastHuffTable::Built),
                 huf_repeat_valid: false,
-                huff_is_dictionary_seed: false,
-                huff_table_spare: None,
                 huff_weights: Default::default(),
                 seen_content: Default::default(),
                 fse_tables: FseTables::new(),
@@ -467,10 +467,8 @@ fn estimator_literals_section_mirrors_emit_for_short_inputs() {
                 matcher: EntropyOnlyMatcher,
                 sequence_capture: None,
                 copy_kernel: crate::encoding::fastpath::select_kernel(),
-                last_huff_table: seed_table,
+                last_huff_table: seed_table.map_or(LastHuffTable::Empty, LastHuffTable::Built),
                 huf_repeat_valid: false,
-                huff_is_dictionary_seed: false,
-                huff_table_spare: None,
                 huff_weights: Default::default(),
                 seen_content: Default::default(),
                 fse_tables: FseTables::new(),
@@ -550,10 +548,12 @@ fn the_preferred_repeat_costs_what_the_emitter_writes() {
                 matcher: EntropyOnlyMatcher,
                 sequence_capture: None,
                 copy_kernel: crate::encoding::fastpath::select_kernel(),
-                last_huff_table: seeded.then(|| seed.clone()),
+                last_huff_table: if seeded {
+                    LastHuffTable::Built(seed.clone())
+                } else {
+                    LastHuffTable::Empty
+                },
                 huf_repeat_valid: valid,
-                huff_is_dictionary_seed: false,
-                huff_table_spare: None,
                 huff_weights: Default::default(),
                 seen_content: Default::default(),
                 fse_tables: FseTables::new(),
@@ -608,10 +608,8 @@ fn a_table_not_worth_its_description_costs_a_raw_section() {
         matcher: EntropyOnlyMatcher,
         sequence_capture: None,
         copy_kernel: crate::encoding::fastpath::select_kernel(),
-        last_huff_table: None,
+        last_huff_table: LastHuffTable::Empty,
         huf_repeat_valid: false,
-        huff_is_dictionary_seed: false,
-        huff_table_spare: None,
         huff_weights: Default::default(),
         seen_content: Default::default(),
         fse_tables: FseTables::new(),
@@ -697,10 +695,8 @@ fn a_section_refused_from_its_code_lengths_is_one_the_table_leaves_raw() {
                         matcher: EntropyOnlyMatcher,
                         sequence_capture: None,
                         copy_kernel: crate::encoding::fastpath::select_kernel(),
-                        last_huff_table: None,
+                        last_huff_table: LastHuffTable::Empty,
                         huf_repeat_valid: false,
-                        huff_is_dictionary_seed: false,
-                        huff_table_spare: None,
                         huff_weights: Default::default(),
                         seen_content: Default::default(),
                         fse_tables: FseTables::new(),
@@ -915,10 +911,8 @@ fn a_section_with_flat_ends_costs_what_the_emitter_writes_for_it() {
         matcher: EntropyOnlyMatcher,
         sequence_capture: None,
         copy_kernel: crate::encoding::fastpath::select_kernel(),
-        last_huff_table: None,
+        last_huff_table: LastHuffTable::Empty,
         huf_repeat_valid: false,
-        huff_is_dictionary_seed: false,
-        huff_table_spare: None,
         huff_weights: Default::default(),
         seen_content: Default::default(),
         fse_tables: FseTables::new(),
@@ -964,8 +958,8 @@ fn a_section_with_flat_ends_costs_what_the_emitter_writes_for_it() {
         literals.len(),
     );
     // The shortcut clears any carried table on both sides.
-    assert!(est_state.last_huff_table.is_none());
-    assert!(emit_state.last_huff_table.is_none());
+    assert!(!est_state.last_huff_table.is_some());
+    assert!(!emit_state.last_huff_table.is_some());
 }
 
 #[test]
@@ -985,10 +979,8 @@ fn retained_heap_size_counts_the_block_buffers() {
         matcher: super::EntropyOnlyMatcher,
         sequence_capture: None,
         copy_kernel: crate::encoding::fastpath::select_kernel(),
-        last_huff_table: None,
+        last_huff_table: LastHuffTable::Empty,
         huf_repeat_valid: false,
-        huff_is_dictionary_seed: false,
-        huff_table_spare: None,
         huff_weights: Default::default(),
         seen_content: Default::default(),
         fse_tables: FseTables::new(),
@@ -1044,10 +1036,10 @@ fn discarded_block_keeps_the_entry_tables() {
         matcher: super::EntropyOnlyMatcher,
         sequence_capture: None,
         copy_kernel: crate::encoding::fastpath::select_kernel(),
-        last_huff_table: Some(huff0_encoder::HuffmanTable::build_from_data(b"aaaabbc")),
+        last_huff_table: LastHuffTable::Built(huff0_encoder::HuffmanTable::build_from_data(
+            b"aaaabbc",
+        )),
         huf_repeat_valid: false,
-        huff_is_dictionary_seed: false,
-        huff_table_spare: None,
         huff_weights: Default::default(),
         seen_content: Default::default(),
         fse_tables: FseTables::new(),
@@ -1065,15 +1057,12 @@ fn discarded_block_keeps_the_entry_tables() {
     state.fse_tables.ll_previous = Some(PreviousFseTable::Custom(entry_fse[0].clone()));
     state.fse_tables.ml_previous = Some(PreviousFseTable::Custom(entry_fse[1].clone()));
     state.fse_tables.of_previous = Some(PreviousFseTable::Custom(entry_fse[2].clone()));
-    let entry_codes = state
-        .last_huff_table
-        .as_ref()
-        .unwrap()
-        .packed_codes()
-        .to_vec();
+    let entry_codes = state.last_huff_table.get().unwrap().packed_codes().to_vec();
     let built = huff0_encoder::HuffmanTable::build_from_data(b"xyzzzzzzzzzz");
     let built_codes = built.packed_codes().to_vec();
     assert_ne!(entry_codes, built_codes);
+    let built_heap = built.heap_size();
+    let weights_before = state.huff_weights.heap_size();
     super::discard_block_tables(
         &mut state,
         super::BlockTables {
@@ -1086,12 +1075,12 @@ fn discarded_block_keeps_the_entry_tables() {
         },
     );
     assert_eq!(
-        state.last_huff_table.as_ref().unwrap().packed_codes()[..],
+        state.last_huff_table.get().unwrap().packed_codes()[..],
         entry_codes
     );
-    assert_eq!(
-        state.huff_table_spare.as_ref().unwrap().packed_codes()[..],
-        built_codes
+    assert!(
+        state.huff_weights.heap_size() >= weights_before + built_heap,
+        "the discarded block's table was dropped rather than kept for the next build",
     );
     let previous = [
         &state.fse_tables.ll_previous,
@@ -1219,10 +1208,8 @@ fn estimator_and_emitter_agree_on_a_block_with_sequences() {
             matcher: EntropyOnlyMatcher,
             sequence_capture: None,
             copy_kernel: crate::encoding::fastpath::select_kernel(),
-            last_huff_table: None,
+            last_huff_table: LastHuffTable::Empty,
             huf_repeat_valid: false,
-            huff_is_dictionary_seed: false,
-            huff_table_spare: None,
             huff_weights: Default::default(),
             seen_content: Default::default(),
             fse_tables: FseTables::new(),
@@ -1287,10 +1274,8 @@ fn raw_partition_fallback_restores_repeat_offset_history() {
         matcher: super::EntropyOnlyMatcher,
         sequence_capture: None,
         copy_kernel: crate::encoding::fastpath::select_kernel(),
-        last_huff_table: None,
+        last_huff_table: LastHuffTable::Empty,
         huf_repeat_valid: false,
-        huff_is_dictionary_seed: false,
-        huff_table_spare: None,
         huff_weights: Default::default(),
         seen_content: Default::default(),
         fse_tables: FseTables::new(),
@@ -1939,10 +1924,8 @@ fn every_tier_writes_the_block_the_scalar_tier_writes() {
             matcher: EntropyOnlyMatcher,
             sequence_capture: None,
             copy_kernel: kernel,
-            last_huff_table: None,
+            last_huff_table: LastHuffTable::Empty,
             huf_repeat_valid: false,
-            huff_is_dictionary_seed: false,
-            huff_table_spare: None,
             huff_weights: Default::default(),
             seen_content: Default::default(),
             fse_tables: FseTables::new(),

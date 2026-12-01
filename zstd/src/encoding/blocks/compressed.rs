@@ -7,7 +7,9 @@ use crate::{
     blocks::block::BlockType,
     encoding::block_header::BlockHeader,
     encoding::fastpath::EncodeTier,
-    encoding::frame_compressor::{CompressState, FseTables, PreviousFseTable, SharedFseTable},
+    encoding::frame_compressor::{
+        CompressState, FseTables, LastHuffTable, PreviousFseTable, SharedFseTable,
+    },
     encoding::workspace::{FORMAT_MIN_MATCH, RegionVec, Workspace, region_bytes},
     encoding::{Matcher, Sequence},
     fse::fse_encoder::{
@@ -741,7 +743,7 @@ pub(crate) fn compress_block_with_post_split<M: Matcher, K: EncodeTier>(
             of_previous: state.fse_tables.of_previous.clone(),
             offset_hist: state.offset_hist,
         },
-        entry_huff: state.last_huff_table.as_ref(),
+        entry_huff: state.last_huff_table.get(),
         entry_huff_valid: state.huf_repeat_valid,
         built_huff,
         scratch_state: CompressState {
@@ -755,10 +757,8 @@ pub(crate) fn compress_block_with_post_split<M: Matcher, K: EncodeTier>(
             copy_kernel: state.copy_kernel,
             // Probes read the table they repeat from `entry_huff` /
             // `built_huff`; this slot stays empty.
-            last_huff_table: None,
+            last_huff_table: LastHuffTable::Empty,
             huf_repeat_valid: false,
-            huff_is_dictionary_seed: false,
-            huff_table_spare: None,
             // Lent, not created: the estimator builds a table per split
             // candidate, and a fresh scratch here would take its buffers again
             // on every post-split block and drop them at the end of it. Handed
@@ -1171,7 +1171,7 @@ fn encode_block_parts<M: Matcher, K: EncodeTier>(
     } else if literals_vec.len() >= min_lits {
         match compress_literals::<K>(
             literals_vec,
-            state.last_huff_table.as_ref(),
+            state.last_huff_table.get(),
             state.huf_repeat_valid,
             &mut writer,
             strategy,
@@ -1429,7 +1429,7 @@ fn estimate_block_parts_size<M: Matcher>(
 ) -> usize {
     let mut sums = SequencePrefixSums::default();
     sums.rebuild(raw_sequences);
-    let previous = state.last_huff_table.take();
+    let previous = core::mem::take(&mut state.last_huff_table);
     let tables = &mut state.fse_tables;
     let previous_fse = [
         tables.ll_previous.take(),
@@ -1439,7 +1439,7 @@ fn estimate_block_parts_size<M: Matcher>(
     let previous_valid = state.huf_repeat_valid;
     let (bytes, outcome, decisions) = estimate_block_parts_size_with(
         state,
-        previous.as_ref(),
+        previous.get(),
         previous_valid,
         [
             previous_fse[0].as_ref(),
@@ -1455,8 +1455,7 @@ fn estimate_block_parts_size<M: Matcher>(
         HuffOutcome::Keep => previous,
         HuffOutcome::New(table) => {
             state.huf_repeat_valid = false;
-            state.huff_is_dictionary_seed = false;
-            Some(table)
+            LastHuffTable::Built(table)
         }
     };
     let [ll, ml, of] = previous_fse;

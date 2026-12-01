@@ -864,8 +864,8 @@ fn heap_size_counts_the_retained_weight_scratch() {
 }
 
 // Regression test: `heap_size()` must count the retained Huffman tables
-// (the active `last_huff_table` and the recycled `huff_table_spare`).
-// A reused context that parks a table would otherwise under-report its
+// (the active `last_huff_table` and the one a replacement parks for the next
+// build). A reused context that parks a table would otherwise under-report its
 // footprint through the public size API.
 #[test]
 fn heap_size_counts_active_and_spare_huffman_tables() {
@@ -877,23 +877,23 @@ fn heap_size_counts_active_and_spare_huffman_tables() {
     );
     let active_bytes = active.heap_size();
     assert!(active_bytes > 0, "built table must own heap buffers");
-    compressor.state.last_huff_table = Some(active);
+    compressor.state.replace_huff_table(active);
     assert_eq!(
         compressor.heap_size(),
         base + active_bytes,
         "heap_size must include the active last_huff_table"
     );
 
-    let spare = crate::huff0::huff0_encoder::HuffmanTable::build_from_data(
+    let next = crate::huff0::huff0_encoder::HuffmanTable::build_from_data(
         b"the quick brown fox jumps over the lazy dog",
     );
-    let spare_bytes = spare.heap_size();
-    assert!(spare_bytes > 0, "built table must own heap buffers");
-    compressor.state.huff_table_spare = Some(spare);
+    let next_bytes = next.heap_size();
+    assert!(next_bytes > 0, "built table must own heap buffers");
+    compressor.state.replace_huff_table(next);
     assert_eq!(
         compressor.heap_size(),
-        base + active_bytes + spare_bytes,
-        "heap_size must include the parked huff_table_spare"
+        base + active_bytes + next_bytes,
+        "heap_size must include the table the replacement parked"
     );
 }
 
@@ -1479,7 +1479,10 @@ fn a_dictionary_huffman_seed_left_in_place_writes_the_fresh_frame() {
             current = dict;
         }
         let frame = reused.compress_independent_frame(payload);
-        if reused.state.huff_is_dictionary_seed {
+        if matches!(
+            reused.state.last_huff_table,
+            super::LastHuffTable::Dictionary(_)
+        ) {
             saw_seed_kept = true;
         } else {
             saw_seed_replaced = true;

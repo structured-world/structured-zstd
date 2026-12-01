@@ -603,7 +603,7 @@ impl FrameTuning {
 
 #[derive(Clone, Default)]
 pub(crate) struct CachedDictionaryEntropy {
-    pub(crate) huff: Option<crate::huff0::huff0_encoder::HuffmanTable>,
+    pub(crate) huff: Option<SharedHuffmanTable>,
     /// Whether `huff` codes every byte value: upstream's `HUF_repeat_valid`.
     pub(crate) huff_valid: bool,
     pub(crate) ll_previous: Option<PreviousFseTable>,
@@ -616,7 +616,9 @@ impl CachedDictionaryEntropy {
     /// table plus any custom LL/ML/OF FSE tables (the `Arc`-boxed `FSETable`
     /// payload and its flat state array). `Default` / `Rle` variants own no heap.
     pub(crate) fn heap_size(&self) -> usize {
-        let mut total = self.huff.as_ref().map_or(0, |h| h.heap_size());
+        let mut total = self.huff.as_ref().map_or(0, |h| {
+            core::mem::size_of::<crate::huff0::huff0_encoder::HuffmanTable>() + h.heap_size()
+        });
         for prev in [&self.ll_previous, &self.ml_previous, &self.of_previous] {
             if let Some(PreviousFseTable::Custom(table) | PreviousFseTable::Dictionary(table, _)) =
                 prev
@@ -667,7 +669,7 @@ impl CachedDictionaryEntropy {
             huff_valid: huff
                 .as_ref()
                 .is_some_and(crate::huff0::huff0_encoder::HuffmanTable::codes_every_byte),
-            huff,
+            huff: huff.map(SharedHuffmanTable::new),
             ll_previous: previous(dictionary.fse.literal_lengths.to_encoder_table(), MAX_LL),
             ml_previous: previous(dictionary.fse.match_lengths.to_encoder_table(), MAX_ML),
             of_previous: previous(dictionary.fse.offsets.to_encoder_table(), offcode_max),
@@ -686,6 +688,52 @@ impl CachedDictionaryEntropy {
 pub(crate) type SharedFseTable = alloc::sync::Arc<FSETable>;
 #[cfg(not(target_has_atomic = "ptr"))]
 pub(crate) type SharedFseTable = alloc::rc::Rc<FSETable>;
+
+/// Shared owner of a dictionary's literals Huffman table, as
+/// [`SharedFseTable`] is of its FSE tables: a frame the dictionary seeds holds
+/// the dictionary's own table rather than a copy of it.
+#[cfg(target_has_atomic = "ptr")]
+pub(crate) type SharedHuffmanTable = alloc::sync::Arc<crate::huff0::huff0_encoder::HuffmanTable>;
+#[cfg(not(target_has_atomic = "ptr"))]
+pub(crate) type SharedHuffmanTable = alloc::rc::Rc<crate::huff0::huff0_encoder::HuffmanTable>;
+
+/// The literals Huffman table the next block may repeat.
+#[derive(Default)]
+pub(crate) enum LastHuffTable {
+    #[default]
+    Empty,
+    /// The attached dictionary's table, shared with the dictionary, that no
+    /// block of this frame has replaced: upstream reads the CDict's entropy in
+    /// place rather than copying it into each frame.
+    Dictionary(SharedHuffmanTable),
+    /// A table a block built.
+    Built(crate::huff0::huff0_encoder::HuffmanTable),
+}
+
+impl LastHuffTable {
+    #[inline]
+    pub(crate) fn get(&self) -> Option<&crate::huff0::huff0_encoder::HuffmanTable> {
+        match self {
+            Self::Empty => None,
+            Self::Dictionary(table) => Some(table),
+            Self::Built(table) => Some(table),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_some(&self) -> bool {
+        !matches!(self, Self::Empty)
+    }
+
+    /// Heap bytes this slot owns: a dictionary's table belongs to the
+    /// dictionary and is counted there.
+    pub(crate) fn heap_size(&self) -> usize {
+        match self {
+            Self::Built(table) => table.heap_size(),
+            Self::Empty | Self::Dictionary(_) => 0,
+        }
+    }
+}
 
 /// Bytes a [`SharedFseTable`] allocation carries in FRONT of the table: the two
 /// reference counts, then whatever padding the table's alignment adds. One
@@ -1569,26 +1617,13 @@ pub(crate) struct CompressState<M: Matcher> {
     /// CPU tier the literal gather runs under, resolved once when the
     /// compressor is built and dispatched on once per block.
     pub(crate) copy_kernel: crate::encoding::fastpath::FastpathKernel,
-    pub(crate) last_huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
+    pub(crate) last_huff_table: LastHuffTable,
     /// Whether `last_huff_table` is a dictionary's table coding every byte
     /// value, untouched by this frame: upstream's `HUF_repeat_valid`, which
     /// lowers the literal floor to 6 and lets a small fast-band section repeat
     /// it without a histogram. A table a block built is upstream's
     /// `HUF_repeat_check`.
     pub(crate) huf_repeat_valid: bool,
-    /// Whether `last_huff_table` is the attached dictionary's table as the
-    /// frame start seeded it, no block having replaced or cleared it since: the
-    /// next frame of the same dictionary keeps it in place instead of copying
-    /// the seed again, as upstream's frames share the CDict's entropy rather
-    /// than rebuild it. Cleared with the table and whenever the dictionary
-    /// changes.
-    pub(crate) huff_is_dictionary_seed: bool,
-    /// Recycled `HuffmanTable` buffers: when a block clears or replaces
-    /// `last_huff_table`, the old table parks here instead of dropping, so
-    /// the next frame's dictionary entropy seed `clone_from`s into existing
-    /// allocations. Without this, every dict-seeded frame whose last block
-    /// ended raw/RLE paid a fresh two-Vec table clone per frame.
-    pub(crate) huff_table_spare: Option<crate::huff0::huff0_encoder::HuffmanTable>,
     /// The Huffman weight builder's three buffers, kept across blocks and
     /// frames. The cheap build path takes a tree and two weight buffers per
     /// call, and it runs once per block plus once per split candidate wherever
@@ -1759,42 +1794,46 @@ impl<M: Matcher> CompressState<M> {
         })
     }
 
-    /// Clears `last_huff_table`, parking the table's buffers in
-    /// `huff_table_spare` for reuse instead of dropping them.
+    /// Clears `last_huff_table`, handing a built table's buffers to the weight
+    /// builder instead of dropping them.
     #[inline]
     pub(crate) fn clear_huff_table(&mut self) {
-        self.huf_repeat_valid = false;
-        self.huff_is_dictionary_seed = false;
-        if let Some(table) = self.last_huff_table.take() {
-            self.park_huff_table(table);
-        }
+        self.set_last_huff_table(LastHuffTable::Empty);
     }
 
-    /// Replaces `last_huff_table` with a table a block built, parking any
-    /// displaced table in `huff_table_spare` for reuse. A built table is never
-    /// valid (upstream sets `HUF_repeat_check`).
+    /// Replaces `last_huff_table` with a table a block built. A built table is
+    /// never valid (upstream sets `HUF_repeat_check`).
     #[inline]
     pub(crate) fn replace_huff_table(&mut self, table: crate::huff0::huff0_encoder::HuffmanTable) {
+        self.set_last_huff_table(LastHuffTable::Built(table));
+    }
+
+    /// Seeds the frame with the attached dictionary's table, shared rather
+    /// than copied. The same dictionary's table already in place is kept.
+    #[inline]
+    pub(crate) fn seed_dictionary_huff_table(&mut self, table: &SharedHuffmanTable, valid: bool) {
+        if !matches!(
+            &self.last_huff_table,
+            LastHuffTable::Dictionary(held) if SharedHuffmanTable::ptr_eq(held, table)
+        ) {
+            self.set_last_huff_table(LastHuffTable::Dictionary(SharedHuffmanTable::clone(table)));
+        }
+        self.huf_repeat_valid = valid;
+    }
+
+    #[inline]
+    fn set_last_huff_table(&mut self, table: LastHuffTable) {
         self.huf_repeat_valid = false;
-        self.huff_is_dictionary_seed = false;
-        if let Some(old) = self.last_huff_table.replace(table) {
+        if let LastHuffTable::Built(old) = core::mem::replace(&mut self.last_huff_table, table) {
             self.park_huff_table(old);
         }
     }
 
-    /// Keeps a table's buffers rather than dropping them. The dictionary seed
-    /// wants one spare to `clone_from` into, once per frame; every further
-    /// table a block displaces goes to the weight builder instead, which takes
-    /// one per block and per split candidate. Overwriting the single spare
-    /// dropped the previous table on every block, so the builds that followed
-    /// allocated their buffers again.
+    /// Keeps a table's buffers for the weight builder, which takes one per
+    /// block and per split candidate, rather than dropping them.
     #[inline]
     pub(crate) fn park_huff_table(&mut self, table: crate::huff0::huff0_encoder::HuffmanTable) {
-        if self.huff_table_spare.is_none() {
-            self.huff_table_spare = Some(table);
-        } else {
-            self.huff_weights.recycle(table);
-        }
+        self.huff_weights.recycle(table);
     }
 }
 
@@ -2582,10 +2621,8 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
                 matcher,
                 sequence_capture: None,
                 copy_kernel: crate::encoding::fastpath::select_kernel(),
-                last_huff_table: None,
+                last_huff_table: LastHuffTable::Empty,
                 huf_repeat_valid: false,
-                huff_is_dictionary_seed: false,
-                huff_table_spare: None,
                 huff_weights: Default::default(),
                 seen_content: Default::default(),
                 fse_tables: FseTables::new(),
@@ -2849,16 +2886,7 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
     /// report its true footprint through `ZSTD_sizeof_CCtx`.
     pub fn heap_size(&self) -> usize {
         let mut total = self.state.matcher.heap_size();
-        total += self
-            .state
-            .last_huff_table
-            .as_ref()
-            .map_or(0, |table| table.heap_size());
-        total += self
-            .state
-            .huff_table_spare
-            .as_ref()
-            .map_or(0, |table| table.heap_size());
+        total += self.state.last_huff_table.heap_size();
         // The weight builder's buffers are kept between blocks and frames, so
         // a reused compressor holds them for as long as it lives.
         total += self.state.huff_weights.heap_size();
@@ -3131,35 +3159,9 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
                 initial_size_hint,
             );
         }
-        if let Some(cache) = cached_entropy {
-            // Refill an empty slot from the recycled spare before
-            // `clone_from`: `Option::clone_from(None ← Some)` falls back to
-            // a fresh clone (two Vec allocations), while `Some ← Some`
-            // delegates to the table's buffer-reusing `clone_from`. Frames
-            // whose last block cleared the table would otherwise re-clone
-            // the dict seed every frame.
-            match &cache.huff {
-                // The table the last frame of this dictionary was seeded with
-                // is still in place: re-borrowed, not copied again.
-                Some(_) if self.state.huff_is_dictionary_seed => {
-                    debug_assert!(self.state.last_huff_table.is_some());
-                    self.state.huf_repeat_valid = cache.huff_valid;
-                }
-                Some(src) => {
-                    if self.state.last_huff_table.is_none() {
-                        self.state.last_huff_table = self.state.huff_table_spare.take();
-                    }
-                    match &mut self.state.last_huff_table {
-                        Some(dst) => dst.clone_from(src),
-                        slot => *slot = Some(src.clone()),
-                    }
-                    self.state.huf_repeat_valid = cache.huff_valid;
-                    self.state.huff_is_dictionary_seed = true;
-                }
-                None => self.state.clear_huff_table(),
-            }
-        } else {
-            self.state.clear_huff_table();
+        match cached_entropy.and_then(|cache| cache.huff.as_ref().map(|t| (t, cache.huff_valid))) {
+            Some((table, valid)) => self.state.seed_dictionary_huff_table(table, valid),
+            None => self.state.clear_huff_table(),
         }
         // Whatever the last frame ended on is about to be replaced. Keep it as
         // this frame's build buffer rather than dropping it, or a reused
@@ -3188,7 +3190,7 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
             .and_then(|cache| cache.of_previous.as_ref())
             .and_then(PreviousFseTable::distribution);
         self.state.matcher.seed_dictionary_entropy(
-            self.state.last_huff_table.as_ref(),
+            self.state.last_huff_table.get(),
             ll_entropy,
             ml_entropy,
             of_entropy,
@@ -3886,7 +3888,8 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         // being removed and must not be restored against a different (or no)
         // dictionary on the next frame.
         self.state.matcher.invalidate_primed_dictionary();
-        self.state.huff_is_dictionary_seed = false;
+        // Let go of the removed dictionary's shared table.
+        self.state.clear_huff_table();
         self.dictionary.take()
     }
 
@@ -3915,7 +3918,7 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         // re-primes (and re-captures) instead of restoring stale tables.
         self.state.matcher.invalidate_primed_dictionary();
         // The Huffman table in place was seeded from the old dictionary.
-        self.state.huff_is_dictionary_seed = false;
+        self.state.clear_huff_table();
         if !prepared.is_used_for_compression() {
             return Ok(self.dictionary.take());
         }
