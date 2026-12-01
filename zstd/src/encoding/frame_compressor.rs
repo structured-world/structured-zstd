@@ -2035,14 +2035,15 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
 }
 
 impl<R: Read, W: Write, D: DictionaryHold> FrameCompressor<R, W, MatchGeneratorDriver, D> {
-    /// A compressor that compresses every frame with `dictionary`, or with
-    /// none, held as given. A `&EncoderDictionary` is borrowed for the
-    /// compressor's lifetime, so a compressor built for one frame reads a
-    /// dictionary prepared once without taking a reference count on it, as
-    /// upstream zstd's `ZSTD_compress_usingCDict` reads its `CDict`.
+    /// A compressor whose dictionary, attached with
+    /// [`Self::set_encoder_dictionary`], is held as `D`. With `D` a
+    /// `&EncoderDictionary` it is borrowed for the compressor's lifetime, so a
+    /// compressor built for one frame reads a dictionary prepared once without
+    /// taking a reference count on it, as upstream zstd's
+    /// `ZSTD_compress_usingCDict` reads its `CDict`.
     ///
-    /// # Errors
-    /// As [`Self::set_encoder_dictionary`].
+    /// It returns the compressor itself, not a `Result`: a compressor is
+    /// several kilobytes, and unwrapping one out of a `Result` copies it.
     ///
     /// # Examples
     /// ```
@@ -2051,22 +2052,15 @@ impl<R: Read, W: Write, D: DictionaryHold> FrameCompressor<R, W, MatchGeneratorD
     /// let dictionary = EncoderDictionary::from_serialized_or_raw_content(b"shared history").unwrap();
     /// for input in [&b"shared history, once more"[..], b"shared history, again"] {
     ///     // A fresh compressor per frame; the dictionary is only borrowed.
-    ///     let mut compressor: FrameCompressor<&[u8], Vec<u8>, _, _> =
-    ///         FrameCompressor::new_with_dictionary(CompressionLevel::Default, Some(&dictionary))
-    ///             .unwrap();
+    ///     let mut compressor: FrameCompressor<&[u8], Vec<u8>, _, &EncoderDictionary> =
+    ///         FrameCompressor::new_with_dictionary_hold(CompressionLevel::Default);
+    ///     compressor.set_encoder_dictionary(&dictionary).unwrap();
     ///     let frame = compressor.compress_independent_frame(input);
     ///     assert!(!frame.is_empty());
     /// }
     /// ```
-    pub fn new_with_dictionary(
-        compression_level: CompressionLevel,
-        dictionary: Option<D>,
-    ) -> Result<Self, crate::decoding::errors::DictionaryDecodeError> {
-        Self::new_with_matcher_and_dictionary(
-            MatchGeneratorDriver::new(1024 * 128, 1),
-            compression_level,
-            dictionary,
-        )
+    pub fn new_with_dictionary_hold(compression_level: CompressionLevel) -> Self {
+        Self::with_matcher(MatchGeneratorDriver::new(1024 * 128, 1), compression_level)
     }
 
     /// Ask `producer` for each block's parse in place of the built-in

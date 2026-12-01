@@ -970,8 +970,13 @@ fn default_compressor_over_a_borrowed_dictionary_writes_the_owned_frames() {
             owned.set_encoder_dictionary(prepared.clone()).unwrap();
             let owned_frame = owned.compress_independent_frame(payload);
 
-            let mut borrowed: FrameCompressor<&'static [u8], Vec<u8>, _, _> =
-                FrameCompressor::new_with_dictionary(level, Some(&prepared)).unwrap();
+            let mut borrowed: FrameCompressor<
+                &'static [u8],
+                Vec<u8>,
+                _,
+                &super::EncoderDictionary,
+            > = FrameCompressor::new_with_dictionary_hold(level);
+            borrowed.set_encoder_dictionary(&prepared).unwrap();
             let borrowed_frame = borrowed.compress_independent_frame(payload);
             assert!(
                 borrowed_frame == owned_frame,

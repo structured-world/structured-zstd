@@ -61,11 +61,11 @@ fn main() {
             for _ in 0..iters {
                 for sample in &samples {
                     // Borrowed for the frame, as libzstd's prepared dictionary is.
-                    let mut cctx: FrameCompressor<&'static [u8], Vec<u8>, _, _> =
-                        FrameCompressor::new_with_dictionary(
-                            CompressionLevel::from_level(level),
-                            Some(&prepared),
-                        )
+                    let mut cctx: FrameCompressor<&'static [u8], Vec<u8>, _, &EncoderDictionary> =
+                        FrameCompressor::new_with_dictionary_hold(CompressionLevel::from_level(
+                            level,
+                        ));
+                    cctx.set_encoder_dictionary(&prepared)
                         .expect("dictionary should attach");
                     cctx.compress_independent_frame_into(sample, &mut out);
                     total += out.len() as u64;
