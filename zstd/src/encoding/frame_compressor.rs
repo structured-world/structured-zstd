@@ -1473,11 +1473,18 @@ pub(crate) fn load_frame_dictionary<M: Matcher, K: EncodeTier>(
         let content = dict.inner.dict_content.as_slice();
         // The built-in matcher indexes the dictionary under the frame's tier.
         match state.matcher.builtin_driver() {
-            Some(driver) => driver.prime_with_dictionary_with::<K>(
-                content,
-                dict.inner.offset_hist,
-                Some(&dict.inner.index),
-            ),
+            // SAFETY: `content` is the dictionary the encoder holds, and every
+            // path that lets it go (`clear_dictionary`, attaching another, the
+            // streaming encoder's equivalents) invalidates the matcher's
+            // primed dictionary first.
+            Some(driver) => unsafe {
+                driver.prime_with_dictionary_with::<K>(
+                    content,
+                    dict.inner.offset_hist,
+                    Some(&dict.inner.index),
+                    true,
+                )
+            },
             None => state
                 .matcher
                 .prime_with_dictionary(content, dict.inner.offset_hist),

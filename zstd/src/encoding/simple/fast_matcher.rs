@@ -2394,6 +2394,12 @@ impl FastKernelMatcher {
         }
     }
 
+    /// Copy a dictionary the history holds borrowed into its own room, before
+    /// the dictionary goes away.
+    pub(crate) fn release_borrowed_history(&mut self) {
+        self.history.release_borrowed();
+    }
+
     /// Moves the main table and the history out of the context's workspace, for
     /// a matcher leaving that context.
     pub(crate) fn leave_workspace(&mut self) {

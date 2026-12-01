@@ -259,6 +259,17 @@ impl MatcherStorage {
         }
     }
 
+    /// Copy a dictionary the history holds borrowed into its own room, before
+    /// the dictionary goes away (see [`HistoryBuf::release_borrowed`]).
+    fn release_borrowed_history(&mut self) {
+        match self {
+            Self::Simple(m) => m.release_borrowed_history(),
+            Self::Dfast(m) => m.history.release_borrowed(),
+            Self::Row(m) => m.history.release_borrowed(),
+            Self::HashChain(m) => m.table.history.release_borrowed(),
+        }
+    }
+
     /// The committed window of the owned history, oldest byte first.
     #[cfg(feature = "ldm")]
     fn committed_window(&self) -> &[u8] {
@@ -2192,7 +2203,9 @@ impl Matcher for MatchGeneratorDriver {
         // calls `prime_with_dictionary_with` under its frame's tier.
         crate::encoding::fastpath::with_encode_tier!(
             self.tier,
-            K => self.prime_with_dictionary_with::<K>(dict_content, offset_hist, None)
+            // SAFETY: without `borrow` the content is copied, so no lifetime
+            // is asked of it.
+            K => unsafe { self.prime_with_dictionary_with::<K>(dict_content, offset_hist, None, false) }
         )
     }
 

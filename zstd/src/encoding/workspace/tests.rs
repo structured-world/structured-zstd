@@ -694,3 +694,108 @@ fn region_bytes_rounds_to_the_alignment() {
 fn region_bytes_refuses_an_overflowing_count() {
     let _ = region_bytes::<u64>(usize::MAX / 4);
 }
+
+// A dictionary committed into an empty history is read where it lies, chunk
+// after contiguous chunk, and survives a layout without being copied: a frame
+// read in place then never copies it.
+#[test]
+fn borrowed_bytes_are_read_in_place_across_layouts() {
+    let dictionary = b"dictionary bytes, committed in two chunks".to_vec();
+    let mut ws = Workspace::new();
+    let mut table: Table<u32> = Table::empty();
+    let mut history = HistoryBuf::new();
+    lay_out_history_and_table(&mut ws, &mut history, 256, &mut table, 16);
+    // SAFETY: `dictionary` outlives every read of `history` below.
+    unsafe {
+        history.extend_borrowed(&dictionary[..10]);
+        history.extend_borrowed(&dictionary[10..]);
+    }
+    assert_eq!(
+        history.as_ptr(),
+        dictionary.as_ptr(),
+        "borrowed, not copied"
+    );
+    assert_eq!(&history[..], &dictionary[..]);
+
+    lay_out_history_and_table(&mut ws, &mut history, 64, &mut table, 16);
+    assert_eq!(
+        history.as_ptr(),
+        dictionary.as_ptr(),
+        "a layout keeps it borrowed"
+    );
+    assert!(
+        history.capacity() >= dictionary.len(),
+        "with room to copy it in"
+    );
+}
+
+// The first write copies borrowed bytes into the room and leaves what they
+// were borrowed from as it was; bytes held stay the same.
+#[test]
+fn a_write_copies_borrowed_bytes_in_first() {
+    let dictionary = b"dictionary".to_vec();
+    let mut ws = Workspace::new();
+    let mut table: Table<u32> = Table::empty();
+    let mut history = HistoryBuf::new();
+    lay_out_history_and_table(&mut ws, &mut history, 256, &mut table, 16);
+    // SAFETY: `dictionary` outlives the borrow, which the append below ends.
+    unsafe { history.extend_borrowed(&dictionary) };
+    history.extend_from_slice(b" + input");
+    assert_ne!(history.as_ptr(), dictionary.as_ptr(), "copied in");
+    assert_eq!(&history[..], b"dictionary + input");
+
+    // A write in place copies too, and the source is never written.
+    let mut other = HistoryBuf::new();
+    // SAFETY: `dictionary` outlives the borrow, which the write below ends.
+    unsafe { other.extend_borrowed(&dictionary) };
+    other[0] = b'D';
+    assert_eq!(&other[..], b"Dictionary");
+    assert_eq!(&dictionary[..], b"dictionary");
+
+    // Bytes that do not continue the borrow are copied after it.
+    let mut joined = HistoryBuf::new();
+    // SAFETY: both slices outlive the borrow, which the second call ends.
+    unsafe {
+        joined.extend_borrowed(&dictionary[..4]);
+        joined.extend_borrowed(b"-tail");
+    }
+    assert_eq!(&joined[..], b"dict-tail");
+}
+
+// Draining borrowed bytes moves nothing; releasing them copies them in at the
+// same length, since a matcher reads its next position floor off the length.
+#[test]
+fn borrowed_bytes_drain_in_place_and_release_by_copy() {
+    let dictionary = b"0123456789".to_vec();
+    let mut history = HistoryBuf::new();
+    // SAFETY: `dictionary` outlives the borrow, which `release_borrowed` ends.
+    unsafe { history.extend_borrowed(&dictionary) };
+    history.drain_front(4);
+    assert_eq!(history.as_ptr(), dictionary[4..].as_ptr());
+    assert_eq!(&history[..], b"456789");
+
+    history.release_borrowed();
+    drop(dictionary);
+    assert_eq!(&history[..], b"456789", "copied in before the source went");
+    history.truncate(0);
+    assert!(history.is_empty());
+}
+
+// A history leaving the workspace keeps borrowed bytes borrowed, and the first
+// write afterwards takes a room of its own.
+#[test]
+fn borrowed_bytes_leaving_the_workspace_need_no_room() {
+    let dictionary = b"dictionary".to_vec();
+    let mut ws = Workspace::new();
+    let mut table: Table<u32> = Table::empty();
+    let mut history = HistoryBuf::new();
+    lay_out_history_and_table(&mut ws, &mut history, 256, &mut table, 16);
+    // SAFETY: `dictionary` outlives the borrow, which the push below ends.
+    unsafe { history.extend_borrowed(&dictionary) };
+    history.leave_workspace();
+    drop(ws);
+    assert_eq!(history.as_ptr(), dictionary.as_ptr());
+    history.push(b'!');
+    assert_eq!(&history[..], b"dictionary!");
+    assert_eq!(history.owned_bytes(), history.capacity());
+}
