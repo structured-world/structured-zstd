@@ -1117,7 +1117,9 @@ impl HistoryBuf {
             // nothing yet, and has room for them when a write copies them in.
             self.written = 0;
         } else {
-            if self.ptr != room.ptr {
+            // A fresh buffer holds nothing: skip the libc call a zero-length
+            // copy still costs on every new frame.
+            if self.len != 0 && self.ptr != room.ptr {
                 // SAFETY: the old room is live and holds `len` written bytes
                 // (see above), and the new one has room for them; `copy`
                 // allows the two to overlap within one allocation.
