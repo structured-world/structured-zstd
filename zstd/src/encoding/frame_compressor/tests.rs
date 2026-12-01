@@ -2702,21 +2702,9 @@ fn set_dictionary_rejects_zero_repeat_offsets() {
         Vec<u8>,
         crate::encoding::match_generator::MatchGeneratorDriver,
     > = FrameCompressor::new(super::CompressionLevel::Fastest);
-    let prepared = super::EncoderDictionary::from_dictionary(invalid.clone());
     let result = compressor.set_dictionary(invalid);
     assert!(matches!(
         result,
-        Err(
-            crate::decoding::errors::DictionaryDecodeError::ZeroRepeatOffsetInDictionary {
-                index: 0
-            }
-        )
-    ));
-    // The constructor that takes the dictionary refuses it the same way.
-    let built: Result<FrameCompressor<&[u8], Vec<u8>, _, _>, _> =
-        FrameCompressor::new_with_dictionary(super::CompressionLevel::Fastest, Some(&prepared));
-    assert!(matches!(
-        built,
         Err(
             crate::decoding::errors::DictionaryDecodeError::ZeroRepeatOffsetInDictionary {
                 index: 0

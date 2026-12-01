@@ -2571,16 +2571,11 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         compression_level: CompressionLevel,
         dictionary: Option<D>,
     ) -> Result<Self, crate::decoding::errors::DictionaryDecodeError> {
-        if let Some(dictionary) = &dictionary {
-            check_attachable(core::borrow::Borrow::borrow(dictionary))?;
+        let mut compressor = Self::with_matcher(matcher, compression_level);
+        if let Some(dictionary) = dictionary {
+            compressor.attach_dictionary(dictionary)?;
         }
-        // Built in the result, not in a local moved into it: the compressor is
-        // several kilobytes, and a fresh compressor per frame paid that copy.
-        let mut compressor = Ok(Self::with_matcher(matcher, compression_level));
-        if let (Ok(built), Some(dictionary)) = (&mut compressor, dictionary) {
-            built.store_dictionary(dictionary);
-        }
-        compressor
+        Ok(compressor)
     }
 
     fn with_matcher(matcher: M, compression_level: CompressionLevel) -> Self {
@@ -3909,14 +3904,18 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         &mut self,
         enc: D,
     ) -> Result<Option<D>, crate::decoding::errors::DictionaryDecodeError> {
-        check_attachable(core::borrow::Borrow::borrow(&enc))?;
-        Ok(self.store_dictionary(enc))
-    }
-
-    /// Store a dictionary [`check_attachable`] accepted, returning the one it
-    /// replaces.
-    fn store_dictionary(&mut self, enc: D) -> Option<D> {
+        // A zero id is not an error here: it marks a raw-content dictionary,
+        // which has no header to carry one. The frame then records no
+        // dictionary ID, so the decoder has to be handed the same bytes.
         let prepared: &EncoderDictionary = core::borrow::Borrow::borrow(&enc);
+        let dictionary = &prepared.inner;
+        if let Some(index) = dictionary.offset_hist.iter().position(|&rep| rep == 0) {
+            return Err(
+                crate::decoding::errors::DictionaryDecodeError::ZeroRepeatOffsetInDictionary {
+                    index: index as u8,
+                },
+            );
+        }
         // A previously-captured CDict prime snapshot belongs to the OLD
         // dictionary; drop it so the first frame with the new dictionary
         // re-primes (and re-captures) instead of restoring stale tables.
@@ -3924,26 +3923,9 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         // The Huffman table in place was seeded from the old dictionary.
         self.state.huff_is_dictionary_seed = false;
         if !prepared.is_used_for_compression() {
-            return self.dictionary.take();
+            return Ok(self.dictionary.take());
         }
-        self.dictionary.replace(enc)
-    }
-}
-
-/// Whether `prepared` can be attached: every repeat offset it seeds is
-/// nonzero. A zero id is not an error here: it marks a raw-content
-/// dictionary, which has no header to carry one. The frame then records no
-/// dictionary ID, so the decoder has to be handed the same bytes.
-fn check_attachable(
-    prepared: &EncoderDictionary,
-) -> Result<(), crate::decoding::errors::DictionaryDecodeError> {
-    match prepared.inner.offset_hist.iter().position(|&rep| rep == 0) {
-        Some(index) => Err(
-            crate::decoding::errors::DictionaryDecodeError::ZeroRepeatOffsetInDictionary {
-                index: index as u8,
-            },
-        ),
-        None => Ok(()),
+        Ok(self.dictionary.replace(enc))
     }
 }
 
