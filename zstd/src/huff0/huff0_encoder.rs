@@ -145,16 +145,32 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         HuffmanEncoder { table, writer }
     }
 
-    /// Encodes the data using the provided table
-    /// Writes
-    /// * Table description
-    /// * Encoded data
-    /// * Padding bits to fill up last byte
-    pub fn encode(&mut self, data: &[u8], with_table: bool) {
+    /// Encodes the data in one stream, after the table description when
+    /// `with_table`: upstream zstd's `HUF_compress1X_usingCTable_internal`,
+    /// through the same unrolled loop each of [`Self::encode4x`]'s streams
+    /// takes, with the tier `K`'s burst kernel.
+    pub fn encode<K: EncodeTier>(&mut self, data: &[u8], with_table: bool) {
         if with_table {
             self.write_table();
         }
-        Self::encode_stream(self.table, self.writer, data);
+        let table_log = self.table.table_log();
+        let packed_codes = self.table.packed_codes();
+        let bytes_written = self.writer.with_aligned_output_mut(|output| {
+            let dst_capacity = Self::huf_tight_compress_bound(data.len(), table_log);
+            // `None` only for a capacity of 8 bytes or less, which the bound
+            // never yields: it is at least 24.
+            let mut bit_c = super::huf_cstream::HufCStream::new(output, dst_capacity)
+                .expect("huf_tight_compress_bound is above 8 bytes");
+            Self::encode_one_stream::<K>(packed_codes, &mut bit_c, data, table_log);
+            bit_c.close()
+        });
+        // As in `encode4x`: zero means the stream overflowed a bound sized to
+        // hold it, which would write an empty stream.
+        assert!(
+            bytes_written > 0,
+            "HufCStream::close overflowed dst_capacity; \
+             huf_tight_compress_bound is undersized for table_log={table_log}",
+        );
     }
 
     /// Encodes the data using the provided table in 4 concatenated streams.
@@ -339,27 +355,6 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         // register-resident (upstream zstd's `HUF_CStream_t` shape) instead of
         // reloading them from `*bit_c` per symbol. Byte-identical output.
         bit_c.encode_unrolled::<K, K_UNROLL, K_FAST_FLUSH, K_LAST_FAST>(table, data);
-    }
-
-    /// Encode one stream and pad it to fill the last byte
-    fn encode_stream<VV: AsMut<Vec<u8>>>(
-        table: &HuffmanTable,
-        writer: &mut BitWriter<VV>,
-        data: &[u8],
-    ) {
-        for symbol in data.iter().rev() {
-            debug_assert!((*symbol as usize) < table.alphabet_len);
-            let (code, num_bits) = unpack_code(table.packed_codes[*symbol as usize]);
-            debug_assert!(num_bits > 0);
-            writer.write_bits(code, num_bits as usize);
-        }
-
-        let bits_to_fill = writer.misaligned();
-        if bits_to_fill == 0 {
-            writer.write_bits(1u32, 8);
-        } else {
-            writer.write_bits(1u32, bits_to_fill);
-        }
     }
 
     /// Per-symbol weights into a caller's buffer; see

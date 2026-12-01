@@ -3779,7 +3779,7 @@ fn emit_reuse_literals<K: EncodeTier>(
     let index_before = writer.index();
     let mut encoder = huff0_encoder::HuffmanEncoder::new(last_table, writer);
     if single_stream {
-        encoder.encode(literals, false);
+        encoder.encode::<K>(literals, false);
     } else {
         encoder.encode4x::<K>(literals, false);
     }
@@ -4034,7 +4034,7 @@ fn compress_literals<K: EncodeTier>(
     let index_before = writer.index();
     let mut encoder = huff0_encoder::HuffmanEncoder::new(encoder_table, writer);
     if single_stream {
-        encoder.encode(literals, new_table)
+        encoder.encode::<K>(literals, new_table)
     } else {
         encoder.encode4x::<K>(literals, new_table)
     };
