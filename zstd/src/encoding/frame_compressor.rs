@@ -2611,6 +2611,7 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         Ok(compressor)
     }
 
+    #[inline(always)]
     fn with_matcher(matcher: M, compression_level: CompressionLevel) -> Self {
         Self {
             uncompressed_data: None,

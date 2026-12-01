@@ -736,6 +736,10 @@ impl MatchGeneratorDriver {
     /// `max_slices_in_window` determines the initial window capacity at construction
     /// time. Effective window sizing is recalculated on every [`reset`](Self::reset)
     /// from the resolved compression level and optional source-size hint.
+    ///
+    /// Inlined so a compressor built around it writes the driver in place:
+    /// out of line it is returned through a temporary and copied in.
+    #[inline(always)]
     pub(crate) fn new(slice_size: usize, max_slices_in_window: usize) -> Self {
         // Validate inputs before deriving window_log_init. Three
         // failure modes need explicit guards:
