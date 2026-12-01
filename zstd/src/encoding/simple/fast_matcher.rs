@@ -574,6 +574,11 @@ impl FastKernelMatcher {
     /// which lays it out in the workspace at the frame's resolved width. Used
     /// by `MatchGeneratorDriver`, which builds the matcher before any source
     /// size is known.
+    ///
+    /// Inlined, as is [`Self::with_params_table`], so the driver writes the
+    /// matcher straight into its storage: out of line it is returned through
+    /// a temporary and copied in.
+    #[inline(always)]
     pub(crate) fn with_params_deferred(
         window_log: u8,
         hash_log: u32,
@@ -589,6 +594,7 @@ impl FastKernelMatcher {
         )
     }
 
+    #[inline(always)]
     fn with_params_table(
         window_log: u8,
         // Redundant here (`hash_table` is already built at this shape), kept in
