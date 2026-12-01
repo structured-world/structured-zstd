@@ -21,7 +21,8 @@ fn main() {
         .take(64)
         .filter(|chunk| chunk.len() >= 64)
         .collect();
-    let mut total = 0usize;
+    // u64: a long run on a 32-bit target passes 4 GiB of output.
+    let mut total = 0u64;
     match side {
         "rust" => {
             use structured_zstd::encoding::{CompressionLevel, FrameCompressor};
@@ -33,7 +34,7 @@ fn main() {
             for _ in 0..iters {
                 for sample in &samples {
                     cctx.compress_independent_frame_into(sample, &mut out);
-                    total += out.len();
+                    total += out.len() as u64;
                 }
             }
         }
@@ -45,7 +46,7 @@ fn main() {
                 for sample in &samples {
                     out.clear();
                     cctx.compress_to_buffer(sample, &mut out).expect("compress");
-                    total += out.len();
+                    total += out.len() as u64;
                 }
             }
         }
@@ -63,7 +64,7 @@ fn main() {
                     cctx.set_encoder_dictionary(prepared.clone())
                         .expect("dictionary should attach");
                     cctx.compress_independent_frame_into(sample, &mut out);
-                    total += out.len();
+                    total += out.len() as u64;
                 }
             }
         }
@@ -76,7 +77,7 @@ fn main() {
                         .expect("attach dictionary");
                     out.clear();
                     cctx.compress_to_buffer(sample, &mut out).expect("compress");
-                    total += out.len();
+                    total += out.len() as u64;
                 }
             }
         }
