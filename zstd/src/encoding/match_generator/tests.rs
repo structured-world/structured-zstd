@@ -6221,7 +6221,7 @@ fn a_primed_tree_dictionary_restores_into_the_frames_parser_state() {
         driver.reset(level);
         driver.prime_with_dictionary(b"abcdefghABCDEFGHijklmnopqrstuvwx", [1, 4, 8]);
         driver.capture_primed_dictionary(level);
-        let Some((MatcherStorage::HashChain(snapshot), ..)) = &driver.primed else {
+        let Some((MatcherStorage::HashChain(snapshot), ..)) = driver.primed.as_deref() else {
             panic!("{level:?}: a binary-tree snapshot was captured");
         };
         assert_eq!(
@@ -6276,7 +6276,7 @@ fn an_attached_tree_snapshot_leaves_the_live_tables_out() {
     assert!(live_tables > 0);
     driver.capture_primed_dictionary(level);
     assert_eq!(driver.hc_matcher().table.tables.len(), live_tables);
-    let Some((MatcherStorage::HashChain(snapshot), ..)) = &driver.primed else {
+    let Some((MatcherStorage::HashChain(snapshot), ..)) = driver.primed.as_deref() else {
         panic!("a tree level captures a tree snapshot");
     };
     assert!(snapshot.table.tables.is_empty());

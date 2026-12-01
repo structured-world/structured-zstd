@@ -468,11 +468,15 @@ pub struct MatchGeneratorDriver {
     /// changes; keyed by the [`PrimedKey`] resolved matcher shape so a snapshot
     /// is only restored into a reset that produces the same matcher — see
     /// `restore_primed_dictionary`.
-    primed: Option<(MatcherStorage, usize, PrimedKey)>,
+    ///
+    /// Boxed with `primed_spare`: a backend's state is the largest part of
+    /// the driver, a fresh compressor never holds either, and every move of
+    /// the compressor would copy their room.
+    primed: Option<alloc::boxed::Box<(MatcherStorage, usize, PrimedKey)>>,
     /// The snapshot a dictionary change set aside, kept for its buffers: the
     /// next dictionary's snapshot is captured into them rather than cloned
     /// anew. Dropped with the dictionary when none is attached any more.
-    primed_spare: Option<MatcherStorage>,
+    primed_spare: Option<alloc::boxed::Box<MatcherStorage>>,
     /// Where the tables live when the driver is reset on its own through
     /// [`Matcher::reset`]; inside a compression context they live in the
     /// context's workspace instead and this stays empty.
@@ -1462,14 +1466,12 @@ impl Matcher for MatchGeneratorDriver {
     /// context's to count. The inline struct itself is accounted by the
     /// owner's `size_of`.
     fn heap_size(&self) -> usize {
-        let snapshot = self
-            .primed
-            .as_ref()
-            .map(|(storage, _, _)| storage)
-            .into_iter()
-            .chain(&self.primed_spare)
-            .map(MatcherStorage::heap_size)
-            .sum::<usize>();
+        // The boxed snapshots' own room counts too: it is on the heap.
+        let snapshot = self.primed.as_deref().map_or(0, |primed| {
+            primed.0.heap_size() + core::mem::size_of::<(MatcherStorage, usize, PrimedKey)>()
+        }) + self.primed_spare.as_deref().map_or(0, |spare| {
+            spare.heap_size() + core::mem::size_of::<MatcherStorage>()
+        });
         #[cfg(feature = "ldm")]
         let ldm = self.ldm.as_ref().map_or(0, |p| p.heap_size())
             + self.ldm_store.heap_size()
@@ -1856,7 +1858,7 @@ impl Matcher for MatchGeneratorDriver {
                 // the only case the restore then accepts.
                 let restored_slot_format = self
                     .primed
-                    .as_ref()
+                    .as_deref()
                     .filter(|(_, _, captured)| {
                         restores_primed_snapshot(dict_use, hint)
                             && *captured

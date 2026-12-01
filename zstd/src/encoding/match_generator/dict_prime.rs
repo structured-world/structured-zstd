@@ -445,7 +445,7 @@ impl MatchGeneratorDriver {
             fast_attach,
             fast_tagged,
         };
-        let Some((snapshot, budget, captured_key)) = &mut self.primed else {
+        let Some((snapshot, budget, captured_key)) = self.primed.as_deref_mut() else {
             return false;
         };
         if *captured_key != key {
@@ -583,7 +583,7 @@ impl MatchGeneratorDriver {
             hc.table.tables = tables;
             hc.table.chain_off = chain_off;
             hc.table.hash3_off = hash3_off;
-            self.primed = Some((snapshot, self.dictionary_retained_budget, key));
+            self.store_primed(snapshot, key);
         } else {
             // Into the buffers of the snapshot it replaces, or of the one a
             // dictionary change set aside, where the backend copies in place;
@@ -593,8 +593,8 @@ impl MatchGeneratorDriver {
             let replaced = self
                 .primed
                 .take()
-                .map(|(storage, ..)| storage)
-                .or_else(|| self.primed_spare.take());
+                .map(|primed| primed.0)
+                .or_else(|| self.primed_spare.take().map(|spare| *spare));
             let snapshot = match (replaced, &mut self.storage) {
                 (Some(MatcherStorage::Dfast(mut snapshot)), MatcherStorage::Dfast(live)) => {
                     snapshot.restore_snapshot(live);
@@ -609,17 +609,27 @@ impl MatchGeneratorDriver {
                 }
                 (_, live) => live.clone(),
             };
-            self.primed = Some((snapshot, self.dictionary_retained_budget, key));
+            self.store_primed(snapshot, key);
         }
+    }
+
+    /// Keep `snapshot` as the dictionary's primed state under `key`.
+    fn store_primed(&mut self, snapshot: MatcherStorage, key: PrimedKey) {
+        self.primed = Some(alloc::boxed::Box::new((
+            snapshot,
+            self.dictionary_retained_budget,
+            key,
+        )));
     }
 
     pub(super) fn invalidate_primed_dictionary_impl(&mut self) {
         // The snapshot belongs to the dictionary being replaced; its buffers
         // stay for the next one's where the capture copies into them.
-        if let Some((storage, ..)) = self.primed.take() {
+        if let Some(primed) = self.primed.take() {
+            let storage = primed.0;
             self.primed_spare =
                 matches!(storage, MatcherStorage::Dfast(_) | MatcherStorage::Row(_))
-                    .then_some(storage);
+                    .then(|| alloc::boxed::Box::new(storage));
         }
         // Drop the Fast-backend CDict-equivalent table cache too: it is keyed
         // to the dictionary being removed / replaced. Left in place, the next
