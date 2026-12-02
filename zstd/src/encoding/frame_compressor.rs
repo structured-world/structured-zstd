@@ -2087,7 +2087,10 @@ impl<Rd: Read> OwnedBlockSource for ReaderBlockSource<Rd> {
 impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// Create a new `FrameCompressor`
     pub fn new(compression_level: CompressionLevel) -> Self {
-        Self::with_matcher(MatchGeneratorDriver::new(1024 * 128, 1), compression_level)
+        Self::with_matcher(
+            || MatchGeneratorDriver::new(1024 * 128, 1),
+            compression_level,
+        )
     }
 }
 
@@ -2117,7 +2120,10 @@ impl<R: Read, W: Write, D: DictionaryHold> FrameCompressor<R, W, MatchGeneratorD
     /// }
     /// ```
     pub fn new_with_dictionary_hold(compression_level: CompressionLevel) -> Self {
-        Self::with_matcher(MatchGeneratorDriver::new(1024 * 128, 1), compression_level)
+        Self::with_matcher(
+            || MatchGeneratorDriver::new(1024 * 128, 1),
+            compression_level,
+        )
     }
 
     /// Ask `producer` for each block's parse in place of the built-in
@@ -2538,7 +2544,7 @@ impl<R: Read, W: Write, D: DictionaryHold> FrameCompressor<R, W, MatchGeneratorD
 impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     /// Create a new `FrameCompressor` with a custom matching algorithm implementation
     pub fn new_with_matcher(matcher: M, compression_level: CompressionLevel) -> Self {
-        Self::with_matcher(matcher, compression_level)
+        Self::with_matcher(|| matcher, compression_level)
     }
 
     /// Attach a pre-parsed dictionary to be used for subsequent compressions.
@@ -2622,22 +2628,25 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         compression_level: CompressionLevel,
         dictionary: Option<D>,
     ) -> Result<Self, crate::decoding::errors::DictionaryDecodeError> {
-        let mut compressor = Self::with_matcher(matcher, compression_level);
+        let mut compressor = Self::with_matcher(|| matcher, compression_level);
         if let Some(dictionary) = dictionary {
             compressor.attach_dictionary(dictionary)?;
         }
         Ok(compressor)
     }
 
+    /// `make` runs at the matcher's own field, so a constructor inlined here
+    /// writes the matcher where the compressor holds it, not into a temporary
+    /// copied in after.
     #[inline(always)]
-    fn with_matcher(matcher: M, compression_level: CompressionLevel) -> Self {
+    fn with_matcher(make: impl FnOnce() -> M, compression_level: CompressionLevel) -> Self {
         Self {
             uncompressed_data: None,
             compressed_data: None,
             dictionary: None,
             source_size_hint: None,
             state: CompressState {
-                matcher,
+                matcher: make(),
                 sequence_capture: None,
                 copy_kernel: crate::encoding::fastpath::select_kernel(),
                 last_huff_table: LastHuffTable::Empty,
