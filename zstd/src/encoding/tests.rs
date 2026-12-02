@@ -1,4 +1,27 @@
-use super::dictionary_describes_frame;
+use super::{dictionary_describes_frame, repeated_byte};
+use alloc::vec;
+
+/// One byte repeated is found at every length, and one other byte anywhere
+/// refutes it: in the bytes compared in place, at the seam where the shifted
+/// compare takes over, and in its tail. A miss at the seam would call a block
+/// RLE that is not, which corrupts the frame.
+#[test]
+fn a_repeated_byte_is_refuted_by_one_other_byte_anywhere() {
+    assert_eq!(repeated_byte(&[]), None);
+    for len in [1usize, 2, 15, 16, 17, 18, 31, 64, 300] {
+        let same = vec![0x5Au8; len];
+        assert_eq!(repeated_byte(&same), Some(0x5A), "len {len}");
+        // A single byte stays one byte repeated whatever it is.
+        if len < 2 {
+            continue;
+        }
+        for at in 0..len {
+            let mut other = same.clone();
+            other[at] = 0x5B;
+            assert_eq!(repeated_byte(&other), None, "len {len}, other byte at {at}");
+        }
+    }
+}
 
 /// The size question answers for any dictionary a caller can name, including
 /// one whose six times does not fit the type.
