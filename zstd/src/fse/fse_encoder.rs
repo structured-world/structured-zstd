@@ -390,7 +390,9 @@ const SEQUENCE_CODE_SYMBOLS: usize = 64;
 /// dependency chain. A stream in RLE mode is a one-state table whose
 /// transitions write nothing, as upstream's `FSE_buildCTable_rle`.
 pub(crate) struct SequenceStateTables {
-    symbol_tt: [[SymbolTT; SEQUENCE_CODE_SYMBOLS]; 3],
+    /// Written only for the codes each stream was asked to encode (rounded up
+    /// to a chunk), the only part read.
+    symbol_tt: [[MaybeUninit<SymbolTT>; SEQUENCE_CODE_SYMBOLS]; 3],
     /// Written only up to each stream's table size, the only part read.
     next: [[MaybeUninit<u16>; MAX_FSE_TABLE_SIZE]; 3],
     table_size: [usize; 3],
@@ -405,35 +407,42 @@ impl SequenceStateTables {
     /// # Safety
     /// `copy(src, dst, len)` copies `len` bytes between non-overlapping
     /// regions and is callable on this CPU.
+    ///
+    /// `symbols[s]` is one past the highest code stream `s` is asked to
+    /// encode: only that many transforms are copied, rounded up to a whole
+    /// chunk, since a block's codes rarely reach the top of the alphabet and
+    /// the copy is paid per block.
     #[inline(always)]
     pub(crate) unsafe fn init<'view>(
         storage: &'view mut MaybeUninit<Self>,
         tables: [Option<&FSETable>; 3],
+        symbols: [usize; 3],
         copy: unsafe fn(*const u8, *mut u8, usize),
     ) -> &'view Self {
         let view = storage.as_mut_ptr();
         // SAFETY: `view` is the storage's own pointer and the streams are
-        // `0..3`; `copy` as the caller guarantees. The three calls write
-        // every transform and every size, so what is left unwritten lies in
-        // `next` past each size, which is `MaybeUninit`.
+        // `0..3`; `copy` as the caller guarantees. The three calls write the
+        // transforms of every code asked for and every size; a transform past
+        // them is never read (`next_state` is given only the codes asked for).
         unsafe {
-            Self::write_stream(view, 0, tables[0], copy);
-            Self::write_stream(view, 1, tables[1], copy);
-            Self::write_stream(view, 2, tables[2], copy);
+            Self::write_stream(view, 0, tables[0], symbols[0], copy);
+            Self::write_stream(view, 1, tables[1], symbols[1], copy);
+            Self::write_stream(view, 2, tables[2], symbols[2], copy);
             storage.assume_init_ref()
         }
     }
 
     /// Write stream `stream`'s parts from `table`, or an RLE stream's
-    /// one-state table for `None`.
+    /// one-state table for `None`: the transforms of its first `symbols`
+    /// codes, and its states.
     ///
-    /// Both copies are whole 32-byte chunks: the transforms are
-    /// `SEQUENCE_CODE_SYMBOLS` 8-byte entries, and a table holds `1 << log`
-    /// 2-byte states with `log >= 5`, the least Accuracy_Log the format can
-    /// carry (RFC 8878 4.1.1, the low four bits plus 5), so 64 bytes and up.
-    /// That lets a tier copy with its own vectors instead of a libc call per
-    /// copy, which on a libc with a slow small `memcpy` (musl) cost more than
-    /// the block's sequence loop gained from the view.
+    /// Both copies are whole 32-byte chunks: the transforms are 8-byte entries
+    /// taken four at a time, and a table holds `1 << log` 2-byte states with
+    /// `log >= 5`, the least Accuracy_Log the format can carry (RFC 8878 4.1.1,
+    /// the low four bits plus 5), so 64 bytes and up. That lets a tier copy
+    /// with its own vectors instead of a libc call per copy, which on a libc
+    /// with a slow small `memcpy` (musl) cost more than the block's sequence
+    /// loop gained from the view.
     ///
     /// # Safety
     /// `view` points at storage for a view, valid for writes, `stream < 3`,
@@ -443,15 +452,24 @@ impl SequenceStateTables {
         view: *mut Self,
         stream: usize,
         table: Option<&FSETable>,
+        symbols: usize,
         copy: unsafe fn(*const u8, *mut u8, usize),
     ) {
         debug_assert!(stream < 3);
+        // Four transforms make a 32-byte chunk; at least one chunk, at most
+        // the row.
+        const PER_CHUNK: usize = 32 / core::mem::size_of::<SymbolTT>();
+        const _: () = assert!(SEQUENCE_CODE_SYMBOLS.is_multiple_of(PER_CHUNK));
+        let symbols = symbols
+            .clamp(1, SEQUENCE_CODE_SYMBOLS)
+            .next_multiple_of(PER_CHUNK);
         // SAFETY: the caller's contract puts both rows inside the storage.
         let (tt, next) = unsafe {
             (
                 (&raw mut (*view).symbol_tt)
-                    .cast::<[SymbolTT; SEQUENCE_CODE_SYMBOLS]>()
-                    .add(stream),
+                    .cast::<[MaybeUninit<SymbolTT>; SEQUENCE_CODE_SYMBOLS]>()
+                    .add(stream)
+                    .cast::<SymbolTT>(),
                 (&raw mut (*view).next)
                     .cast::<[MaybeUninit<u16>; MAX_FSE_TABLE_SIZE]>()
                     .add(stream)
@@ -460,7 +478,7 @@ impl SequenceStateTables {
         };
         let size = match table {
             Some(table) => {
-                let transforms = &table.symbol_tt[..SEQUENCE_CODE_SYMBOLS];
+                let transforms = &table.symbol_tt[..symbols];
                 let size = table.table_size;
                 let states = &table.state_table_flat[..size];
                 debug_assert!(size <= MAX_FSE_TABLE_SIZE);
@@ -468,18 +486,15 @@ impl SequenceStateTables {
                     size >= 32 && size.is_power_of_two(),
                     "an FSE table of {size} states is below the format's least log"
                 );
-                const TRANSFORM_BYTES: usize =
-                    SEQUENCE_CODE_SYMBOLS * core::mem::size_of::<SymbolTT>();
-                const _: () = assert!(TRANSFORM_BYTES.is_multiple_of(32));
-                // SAFETY: a row holds `SEQUENCE_CODE_SYMBOLS` transforms and
-                // `MAX_FSE_TABLE_SIZE >= size` states; the table is a
-                // different allocation. Both lengths are multiples of 32
+                // SAFETY: a row holds `SEQUENCE_CODE_SYMBOLS >= symbols`
+                // transforms and `MAX_FSE_TABLE_SIZE >= size` states; the table
+                // is a different allocation. Both lengths are multiples of 32
                 // (above), which `copy` may require.
                 unsafe {
                     copy(
                         transforms.as_ptr().cast::<u8>(),
                         tt.cast::<u8>(),
-                        TRANSFORM_BYTES,
+                        symbols * core::mem::size_of::<SymbolTT>(),
                     );
                     copy(
                         states.as_ptr().cast::<u8>(),
@@ -491,16 +506,18 @@ impl SequenceStateTables {
             }
             None => {
                 // One state: `nb_bits = (1 + 0) >> 16 = 0`, slot `1 - 1 = 0`.
-                // SAFETY: inside the rows, as above.
-                unsafe {
-                    tt.write(
-                        [SymbolTT {
+                for symbol in 0..symbols {
+                    // SAFETY: `symbol < symbols <= SEQUENCE_CODE_SYMBOLS`,
+                    // inside the row, as above.
+                    unsafe {
+                        tt.add(symbol).write(SymbolTT {
                             delta_nb_bits: 0,
                             delta_find_state: -1,
-                        }; SEQUENCE_CODE_SYMBOLS],
-                    );
-                    next.write(0);
+                        });
+                    }
                 }
+                // SAFETY: inside the row, as above.
+                unsafe { next.write(0) };
                 1
             }
         };
@@ -517,7 +534,10 @@ impl SequenceStateTables {
     /// [`FSETable::next_state`].
     #[inline(always)]
     pub(crate) fn next_state<const S: usize>(&self, symbol: u8, idx: usize) -> State {
-        let tt = self.symbol_tt[S][symbol as usize % SEQUENCE_CODE_SYMBOLS];
+        // SAFETY: the stream's codes are below the `symbols` it was built
+        // for, whose transforms `init` wrote.
+        let tt =
+            unsafe { self.symbol_tt[S][symbol as usize % SEQUENCE_CODE_SYMBOLS].assume_init() };
         let size = self.table_size[S];
         let value = (size + idx) as u32;
         let nb_bits = ((value + tt.delta_nb_bits) >> 16) as usize;
@@ -1348,7 +1368,13 @@ pub(super) fn build_table_from_probabilities_into(probs: &[i32], acc_log: u8, ou
         // raw slot (`0..table_size`); upstream zstd stores `table_size + u`
         // and subtracts on read. `next_state` arithmetic ([`FSETable::next_state`])
         // matches the Rust convention — store the slot directly.
-        state_table_flat[*cursor as usize] = u as u16;
+        // The cursors partition `[0, table_size)` (asserted above), so a
+        // cursor is below `table_size <= MAX_FSE_TABLE_SIZE`, a power of two:
+        // the mask changes no index and leaves the store without the bounds
+        // check it carried on every slot.
+        const _: () = assert!(MAX_FSE_TABLE_SIZE.is_power_of_two());
+        debug_assert!((*cursor as usize) < table_size);
+        state_table_flat[*cursor as usize & (MAX_FSE_TABLE_SIZE - 1)] = u as u16;
         *cursor += 1;
     }
 

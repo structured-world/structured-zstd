@@ -1306,6 +1306,7 @@ fn encode_sequences_section<M: Matcher, K: EncodeTier>(
             writer,
             [&ll_mode, &ml_mode, &of_mode],
             [ll_default, ml_default, of_default],
+            [ll_max + 1, ml_max + 1, of_max + 1],
         );
 
         // Consuming the modes ends their borrow of the slots. The decisions go
@@ -3149,7 +3150,7 @@ fn commit_last_used_table(
 /// `encode_sequences_bmi2`. A macro so each tier's loop is compiled inside its
 /// own function and the bit writer and the FSE lookups inline into it.
 macro_rules! encode_sequences_body {
-    ($sequences:expr, $writer:expr, $modes:expr, $defaults:expr, $copy:expr) => {{
+    ($sequences:expr, $writer:expr, $modes:expr, $defaults:expr, $symbols:expr, $copy:expr) => {{
         let sequences: &[RawSequence] = $sequences;
         let writer: &mut BitWriter<&mut Vec<u8>> = $writer;
         let [ll_mode, ml_mode, of_mode]: [&FseTableMode<'_>; 3] = $modes;
@@ -3208,6 +3209,7 @@ macro_rules! encode_sequences_body {
                 crate::fse::fse_encoder::SequenceStateTables::init(
                     &mut view,
                     [ll_table, ml_table, of_table],
+                    $symbols,
                     $copy,
                 )
             };
@@ -3404,6 +3406,8 @@ fn encode_sequences<K: EncodeTier>(
     // than read off `FseTables`, whose accessors borrow the whole struct while
     // the caller is holding its slots.
     defaults: [&FSETable; 3],
+    // Per stream, one past the highest code any of `sequences` carries.
+    symbols: [usize; 3],
 ) {
     crate::encoding::fastpath::tier_match!(K {
         #[cfg(all(
@@ -3412,9 +3416,9 @@ fn encode_sequences<K: EncodeTier>(
         ))]
         // SAFETY: the tier is only selected after confirming BMI2 (and AVX2).
         crate::encoding::fastpath::FastpathKernel::Avx2Bmi2 => unsafe {
-            encode_sequences_bmi2(sequences, writer, modes, defaults)
+            encode_sequences_bmi2(sequences, writer, modes, defaults, symbols)
         },
-        _ => encode_sequences_scalar(sequences, writer, modes, defaults),
+        _ => encode_sequences_scalar(sequences, writer, modes, defaults, symbols),
     })
 }
 
@@ -3430,12 +3434,14 @@ unsafe fn encode_sequences_bmi2(
     writer: &mut BitWriter<&mut Vec<u8>>,
     modes: [&FseTableMode<'_>; 3],
     defaults: [&FSETable; 3],
+    symbols: [usize; 3],
 ) {
     encode_sequences_body!(
         sequences,
         writer,
         modes,
         defaults,
+        symbols,
         crate::decoding::simd_copy::copy_avx2
     )
 }
@@ -3445,13 +3451,14 @@ fn encode_sequences_scalar(
     writer: &mut BitWriter<&mut Vec<u8>>,
     modes: [&FseTableMode<'_>; 3],
     defaults: [&FSETable; 3],
+    symbols: [usize; 3],
 ) {
     /// The plain copy; the view's lengths need nothing more of it.
     unsafe fn copy_bytes(src: *const u8, dst: *mut u8, len: usize) {
         // SAFETY: as `SequenceStateTables::init` requires of its copy.
         unsafe { core::ptr::copy_nonoverlapping(src, dst, len) }
     }
-    encode_sequences_body!(sequences, writer, modes, defaults, copy_bytes)
+    encode_sequences_body!(sequences, writer, modes, defaults, symbols, copy_bytes)
 }
 
 /// RFC 8878 3.1.1.3.1: a first byte below 128 is the count; 128..=254 leads
