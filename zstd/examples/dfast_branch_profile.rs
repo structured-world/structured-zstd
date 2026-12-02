@@ -1,10 +1,11 @@
 //! Branch outcome counts of the double-fast scan for one cell: compress the
-//! input `iters` times with a reused compressor, then print, for each
-//! probed scan branch, how often it ran, was taken, and changed outcome.
+//! input `iters` times with a reused compressor, as one frame or, given a
+//! chunk size, as one frame per chunk, then print, for each probed scan
+//! branch, how often it ran, was taken, and changed outcome.
 //!
 //! Run: `cargo run --release -p structured-zstd --features
 //!        kernel-trace,dict-builder --example dfast_branch_profile --
-//!        <level> <iters> <input> [dict]`
+//!        <level> <iters> <input> [dict] [chunk]`
 
 use structured_zstd::encoding::{CompressionLevel, FrameCompressor, branch_profile};
 
@@ -19,9 +20,16 @@ fn main() {
         cctx.set_dictionary_from_bytes(&dict)
             .expect("dictionary should attach");
     }
+    let chunk: usize = args
+        .get(5)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(src.len())
+        .max(1);
     let mut out = Vec::new();
     for _ in 0..iters {
-        cctx.compress_independent_frame_into(&src, &mut out);
+        for frame in src.chunks(chunk) {
+            cctx.compress_independent_frame_into(frame, &mut out);
+        }
     }
     print!("{}", branch_profile::report());
     eprintln!("frames {iters} last frame {} bytes", out.len());
