@@ -2043,28 +2043,30 @@ fn an_input_the_size_of_the_window_lays_out_its_bytes() {
 /// drops the capacity the reset just kept.
 #[test]
 fn restoring_a_snapshot_keeps_the_block_queue_allocation() {
-    use alloc::collections::VecDeque;
-    let queue = |len: usize| -> VecDeque<usize> { (0..len).collect() };
+    use crate::encoding::block_ledger::BlockLedger;
+    let entries: alloc::vec::Vec<usize> = (0..64).collect();
 
     let mut live = DfastMatchGenerator::new(1 << 16);
-    live.window_blocks = queue(64);
+    live.window_blocks = BlockLedger::from_slice(&entries);
     live.window_blocks.clear();
-    let kept = live.window_blocks.capacity();
+    let kept = live.window_blocks.heap_capacity();
+    assert!(kept > 0, "64 blocks spill to the heap");
     let mut snapshot = DfastMatchGenerator::new(1 << 16);
-    snapshot.window_blocks = queue(2);
+    snapshot.window_blocks = BlockLedger::from_slice(&entries[..2]);
     live.restore_snapshot(&mut snapshot);
-    assert_eq!(live.window_blocks, queue(2));
+    assert_eq!(live.window_blocks.to_vec(), entries[..2]);
     assert!(
-        live.window_blocks.capacity() >= kept,
+        live.window_blocks.heap_capacity() >= kept,
         "the dfast queue was reallocated at {} for a room of {kept}",
-        live.window_blocks.capacity()
+        live.window_blocks.heap_capacity()
     );
     assert_eq!(
-        snapshot.window_blocks,
-        queue(2),
+        snapshot.window_blocks.to_vec(),
+        entries[..2],
         "the snapshot keeps its own"
     );
 
+    let queue = |len: usize| -> alloc::collections::VecDeque<usize> { (0..len).collect() };
     let mut live = RowMatchGenerator::new(1 << 16);
     live.chunk_lens = queue(64);
     live.chunk_lens.clear();
@@ -5357,7 +5359,7 @@ fn dfast_seed_remaining_hashable_starts_seeds_last_short_hash_positions() {
     matcher.commit_input(&block);
     matcher.ensure_hash_tables();
 
-    let current_len = matcher.window_blocks.back().copied().unwrap_or(0);
+    let current_len = matcher.window_blocks.back().unwrap_or(0);
     let current_abs_start = matcher.history_abs_start + matcher.window_size - current_len;
     let seed_start = current_len - DFAST_MIN_MATCH_LEN;
     matcher.seed_remaining_hashable_starts(current_abs_start, current_len, seed_start);
@@ -5403,7 +5405,7 @@ fn dfast_seed_remaining_hashable_starts_skips_the_gap_and_covered_starts() {
         let block = deterministic_high_entropy_bytes(0x7BB2_DA91_441E_C0EF, 64);
         matcher.commit_input(&block);
         matcher.ensure_hash_tables();
-        let current_len = matcher.window_blocks.back().copied().unwrap_or(0);
+        let current_len = matcher.window_blocks.back().unwrap_or(0);
         let current_abs_start = matcher.history_abs_start + matcher.window_size - current_len;
         (matcher, current_abs_start, current_len)
     };

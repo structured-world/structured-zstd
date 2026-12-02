@@ -10,7 +10,6 @@
 //! `match_generator` can keep dispatching to `DfastMatchGenerator`
 //! through the `dfast::` import path.
 
-use alloc::collections::VecDeque;
 use core::convert::TryInto;
 
 use super::Sequence;
@@ -110,7 +109,7 @@ pub(crate) struct DfastMatchGenerator {
     /// matcher can still pop blocks block-by-block on eviction
     /// (advancing `history_start` by each pop) while the actual byte
     /// storage lives once, in `history`.
-    pub(crate) window_blocks: VecDeque<usize>,
+    pub(crate) window_blocks: crate::encoding::block_ledger::BlockLedger,
     pub(crate) window_size: usize,
     /// Bytes at the tail of `history` that have been read but not yet claimed
     /// by a block (see `fill_uncommitted`). Tracked explicitly rather than
@@ -482,7 +481,7 @@ impl DfastMatchGenerator {
     pub(crate) fn new(max_window_size: usize) -> Self {
         Self {
             max_window_size,
-            window_blocks: VecDeque::new(),
+            window_blocks: crate::encoding::block_ledger::BlockLedger::default(),
             window_size: 0,
             uncommitted_len: 0,
             history: HistoryBuf::new(),
@@ -803,7 +802,7 @@ impl DfastMatchGenerator {
     /// deque, and any attached dictionary tables.
     pub(crate) fn heap_size(&self) -> usize {
         use crate::encoding::dict_attach::DictTableHeap;
-        self.window_blocks.capacity() * core::mem::size_of::<usize>()
+        self.window_blocks.heap_capacity() * core::mem::size_of::<usize>()
             + self.history.owned_bytes()
             + self.tables.owned_bytes()
             + self
@@ -955,7 +954,7 @@ impl DfastMatchGenerator {
                 core::slice::from_raw_parts(ptr.add(block_start), block_end - block_start)
             };
         }
-        let last_len = self.window_blocks.back().copied().unwrap_or(0);
+        let last_len = self.window_blocks.back().unwrap_or(0);
         &self.history[self.history.len() - self.uncommitted_len - last_len
             ..self.history.len() - self.uncommitted_len]
     }
@@ -1114,7 +1113,7 @@ impl DfastMatchGenerator {
 
     pub(crate) fn skip_matching(&mut self, incompressible_hint: Option<bool>) {
         self.ensure_hash_tables();
-        let current_len = self.window_blocks.back().copied().unwrap_or(0);
+        let current_len = self.window_blocks.back().unwrap_or(0);
         if current_len == 0 {
             // No block committed yet, so none to seed. Mirrors the gate
             // `start_matching` uses.
@@ -1175,7 +1174,7 @@ impl DfastMatchGenerator {
 
     pub(crate) fn skip_matching_dense(&mut self) {
         self.ensure_hash_tables();
-        let current_len = self.window_blocks.back().copied().unwrap_or(0);
+        let current_len = self.window_blocks.back().unwrap_or(0);
         if current_len == 0 {
             // Same gate as `skip_matching` and `start_matching`: no block
             // committed yet, so none to seed.
@@ -1220,7 +1219,7 @@ impl DfastMatchGenerator {
     #[cfg(feature = "ldm")]
     pub(crate) fn skip_long_match(&mut self) {
         self.ensure_hash_tables();
-        let current_len = self.window_blocks.back().copied().unwrap_or(0);
+        let current_len = self.window_blocks.back().unwrap_or(0);
         let end = self.history_abs_start + self.window_size;
         let from = end - current_len.min(crate::encoding::ldm::LONG_MATCH_INDEXED_TAIL);
         self.insert_positions(from, end);
@@ -1248,7 +1247,7 @@ impl DfastMatchGenerator {
             self.tables.fill(DFAST_EMPTY_SLOT);
             self.tagged = false;
         }
-        let current_len = self.window_blocks.back().copied().unwrap_or(0);
+        let current_len = self.window_blocks.back().unwrap_or(0);
         if current_len == 0 {
             return;
         }
@@ -1285,7 +1284,7 @@ impl DfastMatchGenerator {
     /// [`Self::finish_dict_copy`] to fill from it.
     pub(crate) fn skip_matching_for_dict_copy(&mut self) {
         self.ensure_hash_tables();
-        let current_len = self.window_blocks.back().copied().unwrap_or(0);
+        let current_len = self.window_blocks.back().unwrap_or(0);
         if current_len == 0 {
             return;
         }
@@ -1614,7 +1613,7 @@ impl DfastMatchGenerator {
     ) {
         self.ensure_hash_tables();
 
-        let current_len = self.window_blocks.back().copied().unwrap_or(0);
+        let current_len = self.window_blocks.back().unwrap_or(0);
         if current_len == 0 {
             return;
         }
@@ -2282,7 +2281,7 @@ impl DfastMatchGenerator {
             let block_start = current_abs_start - self.borrowed_abs_base;
             (unsafe { ptr.add(block_start) }, block_end - block_start)
         } else {
-            let last_len = self.window_blocks.back().copied().unwrap_or(0);
+            let last_len = self.window_blocks.back().unwrap_or(0);
             // Measure back from the COMMITTED end: unclaimed input can sit
             // past it.
             let off = self.history.len() - self.uncommitted_len - last_len;

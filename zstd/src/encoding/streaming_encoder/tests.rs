@@ -855,9 +855,9 @@ fn a_sliding_stream_keeps_its_history_in_the_workspace() {
     let input: Vec<u8> = (0..1u32 << 20)
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 & 0x3F)
         .collect();
-    let mut cases = vec![(3, false), (9, false), (16, false)];
-    #[cfg(feature = "ldm")]
-    cases.push((3, true));
+    let cases = [(3, false), (9, false), (16, false)]
+        .into_iter()
+        .chain(cfg!(feature = "ldm").then_some((3, true)));
     for (level, long_distance) in cases {
         let level = CompressionLevel::Level(level);
         let params = crate::encoding::CompressionParameters::builder(level)

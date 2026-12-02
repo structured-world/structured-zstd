@@ -47,6 +47,7 @@
 //! a given level (window + match-finder tables + block staging).
 
 pub(crate) mod block_header;
+pub(crate) mod block_ledger;
 pub(crate) mod blocks;
 pub(crate) mod cparams;
 pub(crate) mod dict_attach;
