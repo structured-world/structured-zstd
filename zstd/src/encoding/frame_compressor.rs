@@ -1573,7 +1573,7 @@ pub(crate) fn resolve_frame_params(
     overrides: &crate::encoding::parameters::ParamOverrides,
 ) -> crate::encoding::levels::config::FrameParams {
     match dictionary {
-        Some(dict) if !dict.inner.dict_content.is_empty() => memo.resolve_shared(
+        Some(dict) if !dict.inner.dict_content.is_empty() => *memo.resolve_shared(
             &dict.inner.frame_params,
             level,
             hint,
@@ -3100,16 +3100,37 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         // matcher also sizes its dictionary tables from. Set before `reset`
         // (which consumes both) and only when a dictionary will actually be
         // primed.
-        let dict_frame = (use_dictionary_state && attached(&self.dictionary).is_some())
-            .then(|| self.resolve_frame_params(initial_size_hint, true));
-        if let Some(frame) = dict_frame
-            && let Some(dict) = attached(&self.dictionary)
-        {
+        // The answer is read where it is kept (the dictionary, or this
+        // compressor's memo) and copied from there once to the matcher and once
+        // here, never through a returned temporary.
+        let dict_frame = if use_dictionary_state && let Some(dict) = attached(&self.dictionary) {
+            let resolved;
+            let frame = if dict.inner.dict_content.is_empty() {
+                resolved = resolve_frame_params(
+                    &mut self.dict_params,
+                    self.compression_level,
+                    initial_size_hint,
+                    None,
+                    &self.tuning.overrides,
+                );
+                &resolved
+            } else {
+                self.dict_params.resolve_shared(
+                    &dict.inner.frame_params,
+                    self.compression_level,
+                    initial_size_hint,
+                    dict.sizes(),
+                    &self.tuning.overrides,
+                )
+            };
             self.state.matcher.set_dictionary_size_hint(dict.sizes());
             if let Some(driver) = self.state.matcher.builtin_driver() {
                 driver.set_dict_frame_params(frame);
             }
-        }
+            Some(*frame)
+        } else {
+            None
+        };
         // Clearing buffers to allow re-using of the compressor
         let block_target = self.block_ceiling();
         // Raw frames emit straight from the staged buffer and never consult
@@ -3143,11 +3164,15 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         // frame runs, costing a few bytes on small literal sections).
         // A dictionary frame runs the CDict's strategy, resolved above and
         // handed to the matcher's reset; any other frame is resolved here.
-        let params = match dict_frame {
+        let plain_frame;
+        let params = match &dict_frame {
             Some(frame) => frame,
-            None => self.resolve_frame_params(initial_size_hint, use_dictionary_state),
+            None => {
+                plain_frame = self.resolve_frame_params(initial_size_hint, use_dictionary_state);
+                &plain_frame
+            }
         };
-        self.sync_effective_strategy(&params);
+        self.sync_effective_strategy(params);
         // `initial_size_hint` (captured before the `.take()` above) — by here
         // `self.source_size_hint` is None.
         self.state.huf_optimal_search =
@@ -3178,7 +3203,7 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
                 &mut self.state,
                 self.compression_level,
                 dict,
-                &params,
+                params,
                 initial_size_hint,
             );
         }

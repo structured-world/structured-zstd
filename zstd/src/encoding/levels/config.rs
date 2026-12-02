@@ -1192,28 +1192,26 @@ pub(crate) struct DictParamsKey {
 
 impl DictParamsMemo {
     /// [`resolve_level_params_with_dict`], answered from the last call when it
-    /// asked the same.
+    /// asked the same. The answer is lent where it is kept: a caller copies it
+    /// once, to where it is used, rather than through a returned temporary.
     pub(crate) fn resolve(
         &mut self,
         level: CompressionLevel,
         source_size: Option<u64>,
         sizes: crate::encoding::DictionarySizes,
         overrides: &crate::encoding::parameters::ParamOverrides,
-    ) -> FrameParams {
+    ) -> &FrameParams {
         let key = DictParamsKey {
             level,
             source_size,
             sizes,
             overrides: *overrides,
         };
-        if let Some(kept) = &self.0
-            && kept.0 == key
-        {
-            return kept.1;
+        if !self.0.as_ref().is_some_and(|kept| kept.0 == key) {
+            let answer = resolve_level_params_with_dict(level, source_size, sizes, overrides);
+            self.keep(key, answer);
         }
-        let answer = resolve_level_params_with_dict(level, source_size, sizes, overrides);
-        self.keep(key, answer);
-        answer
+        &self.0.as_ref().expect("an answer was kept for this key").1
     }
 
     /// Heap bytes the memo holds: the kept answer's room, once it has one.
@@ -1233,15 +1231,16 @@ impl DictParamsMemo {
 
     /// [`Self::resolve`], also asking the answer the dictionary keeps before
     /// resolving, and leaving it there for the next compressor when the
-    /// dictionary keeps none yet.
-    pub(crate) fn resolve_shared(
-        &mut self,
-        shared: &SharedDictParams,
+    /// dictionary keeps none yet. Lent from wherever it is kept, as
+    /// [`Self::resolve`] lends it.
+    pub(crate) fn resolve_shared<'a>(
+        &'a mut self,
+        shared: &'a SharedDictParams,
         level: CompressionLevel,
         source_size: Option<u64>,
         sizes: crate::encoding::DictionarySizes,
         overrides: &crate::encoding::parameters::ParamOverrides,
-    ) -> FrameParams {
+    ) -> &'a FrameParams {
         let key = DictParamsKey {
             level,
             source_size,
@@ -1251,7 +1250,7 @@ impl DictParamsMemo {
         if let Some(kept) = &self.0
             && kept.0 == key
         {
-            return kept.1;
+            return &self.0.as_ref().expect("checked above").1;
         }
         // The dictionary's answer is read in place, not copied into the memo:
         // it stays there for this compressor's next frame as for any other, so
@@ -1259,16 +1258,19 @@ impl DictParamsMemo {
         if let Some((kept, answer)) = shared.get()
             && *kept == key
         {
-            return *answer;
+            return answer;
         }
         let answer = resolve_level_params_with_dict(level, source_size, sizes, overrides);
         shared.publish_with(|| Some((key, answer)));
+        if let Some((kept, answer)) = shared.get()
+            && *kept == key
+        {
+            return answer;
+        }
         // Kept here only when the dictionary keeps another answer, which the
         // next frame of this compressor could not read there.
-        if !shared.get().is_some_and(|(kept, _)| *kept == key) {
-            self.keep(key, answer);
-        }
-        answer
+        self.keep(key, answer);
+        &self.0.as_ref().expect("an answer was kept for this key").1
     }
 }
 

@@ -1356,13 +1356,16 @@ impl MatchGeneratorDriver {
     /// resolved for the same level, source size, dictionary and knobs it
     /// hinted, so the reset takes them instead of resolving them again.
     /// Written where the reset leaves them, so they are not copied twice;
-    /// nothing reads `dict_frame` between this and that reset.
+    /// nothing reads `dict_frame` between this and that reset. Taken by
+    /// reference and copied once, straight from where the answer is kept: by
+    /// value, the struct crossed a stack temporary on its way in, and a copy
+    /// that reads such a freshly written temporary stalls on store forwarding.
     #[inline]
     pub(crate) fn set_dict_frame_params(
         &mut self,
-        frame: crate::encoding::levels::config::FrameParams,
+        frame: &crate::encoding::levels::config::FrameParams,
     ) {
-        self.dict_frame = Some(frame);
+        self.dict_frame = Some(*frame);
         self.dict_frame_preset = true;
     }
 
@@ -1588,24 +1591,21 @@ impl Matcher for MatchGeneratorDriver {
                 );
             }
             Some(sizes) => {
-                self.dict_frame = Some(self.dict_params.resolve(level, hint, sizes, &overrides));
+                self.dict_frame = Some(*self.dict_params.resolve(level, hint, sizes, &overrides));
             }
             None => self.dict_frame = None,
         }
-        let (params, dict_plan, dict_use, dict_tables) = match self.dict_frame {
-            Some(frame) => (
-                frame.params,
-                frame.row_plan,
-                frame.dict_use,
-                frame.dict_tables,
-            ),
-            None => (
-                crate::encoding::levels::config::resolve_frame_params(level, hint, &overrides),
-                None,
-                None,
-                None,
-            ),
+        // Each read straight from the kept answer: gathered into one tuple
+        // first, the params were copied twice more, the second copy reading the
+        // first while its stores were still in flight.
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut params = match &self.dict_frame {
+            Some(frame) => frame.params,
+            None => crate::encoding::levels::config::resolve_frame_params(level, hint, &overrides),
         };
+        let dict_plan = self.dict_frame.as_ref().and_then(|frame| frame.row_plan);
+        let dict_use = self.dict_frame.as_ref().and_then(|frame| frame.dict_use);
+        let dict_tables = self.dict_frame.as_ref().and_then(|frame| frame.dict_tables);
         // A dictionary loaded into the frame's tables is indexed at the frame's
         // own cParams: there is no separate set of tables sized for it.
         let loaded_into_frame = dict_use == Some(crate::encoding::levels::config::DictUse::Load);
@@ -1616,8 +1616,6 @@ impl Matcher for MatchGeneratorDriver {
         // is loaded, the CDict's otherwise, as the resolution gave them.
         debug_assert_eq!(dict_hint.is_some(), dict_tables.is_some());
         self.dict_reach_log = dict_tables.map(|cd| (cd.hash_log + 3).max(cd.chain_log + 1).min(31));
-        #[cfg_attr(not(test), allow(unused_mut))]
-        let mut params = params;
         // Test-only: apply a parse×search override so the matrix can be
         // exercised without editing `LEVEL_TABLE`. Mutating `params` here
         // (before `next_backend`) flows the override through storage

@@ -1109,7 +1109,7 @@ impl<M: Matcher> CompressionContext<M> {
         if use_dictionary_state && let Some(dict) = self.dictionary.as_ref() {
             self.state.matcher.set_dictionary_size_hint(dict.sizes());
             if let Some(driver) = self.state.matcher.builtin_driver() {
-                driver.set_dict_frame_params(params);
+                driver.set_dict_frame_params(&params);
             }
         }
         // The matcher resolves the frame from the LAST hint it was handed, so
