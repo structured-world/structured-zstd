@@ -1163,30 +1163,46 @@ impl HistoryBuf {
         }
     }
 
-    /// Appends `bytes` by reference rather than by copy when the buffer holds
-    /// nothing else yet, or they continue the bytes it already borrows: a
-    /// dictionary committed ahead of input that a frame reads in place is then
-    /// never copied, as upstream zstd reads an attached dictionary from the
-    /// `CDict`'s own buffer. Copied like [`Self::extend_from_slice`] otherwise,
-    /// and copied in by the first write after.
+    /// Appends `region[range]` by reference rather than by copy when the
+    /// buffer holds nothing else yet, or it continues the bytes it already
+    /// borrows from the same region: a dictionary committed ahead of input that
+    /// a frame reads in place is then never copied, as upstream zstd reads an
+    /// attached dictionary from the `CDict`'s own buffer. Copied like
+    /// [`Self::extend_from_slice`] otherwise, and copied in by the first write
+    /// after.
+    ///
+    /// The whole `region` rather than the chunk alone: the bytes are read
+    /// through a pointer taken from it, which may read every later chunk of it
+    /// that continues the borrow. A pointer taken from one chunk's slice may
+    /// read that chunk only, so reading the next one through it is undefined
+    /// behaviour even where the bytes are adjacent.
     ///
     /// # Safety
     ///
-    /// `bytes` must stay valid and unchanged while the buffer holds them
-    /// borrowed: until a write or [`Self::release_borrowed`] copies them in,
-    /// or its length drops to zero.
-    pub(crate) unsafe fn extend_borrowed(&mut self, bytes: &[u8]) {
+    /// `region` must stay valid and unchanged while the buffer holds any of it
+    /// borrowed: until a write or [`Self::release_borrowed`] copies it in, or
+    /// its length drops to zero. Calls that continue a borrow pass the same
+    /// region.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `range` is not inside `region`.
+    pub(crate) unsafe fn extend_borrowed(&mut self, region: &[u8], range: core::ops::Range<usize>) {
+        let bytes = &region[range.clone()];
         if bytes.is_empty() {
             return;
         }
+        // From the region's own pointer, never through `bytes`, so it keeps the
+        // whole region's permission.
+        let start = region.as_ptr().wrapping_add(range.start);
         if self.len == 0 {
-            self.ptr = NonNull::from(bytes).cast::<u8>();
+            // SAFETY: `start` points into `region`, a live slice, so it is non-null.
+            self.ptr = unsafe { NonNull::new_unchecked(start.cast_mut()) };
             self.len = bytes.len();
             self.borrowed = true;
             return;
         }
-        if self.borrowed && core::ptr::eq(self.ptr.as_ptr().wrapping_add(self.len), bytes.as_ptr())
-        {
+        if self.borrowed && core::ptr::eq(self.ptr.as_ptr().wrapping_add(self.len), start) {
             self.len += bytes.len();
             return;
         }

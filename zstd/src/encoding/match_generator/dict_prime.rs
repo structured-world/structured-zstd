@@ -280,10 +280,12 @@ impl MatchGeneratorDriver {
             let chunk = &dict_content[start..end];
             self.fill_in_place(chunk.len(), &mut |history| {
                 if borrow {
+                    // The whole dictionary goes with the chunk, so the next
+                    // chunk continues the borrow through the same pointer.
                     // SAFETY: the caller keeps `dict_content` valid and
                     // unchanged until the dictionary is invalidated, which
                     // releases the borrowed history.
-                    unsafe { history.extend_borrowed(chunk) };
+                    unsafe { history.extend_borrowed(dict_content, start..end) };
                 } else {
                     history.extend_from_slice(chunk);
                 }

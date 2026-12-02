@@ -707,8 +707,8 @@ fn borrowed_bytes_are_read_in_place_across_layouts() {
     lay_out_history_and_table(&mut ws, &mut history, 256, &mut table, 16);
     // SAFETY: `dictionary` outlives every read of `history` below.
     unsafe {
-        history.extend_borrowed(&dictionary[..10]);
-        history.extend_borrowed(&dictionary[10..]);
+        history.extend_borrowed(&dictionary, 0..10);
+        history.extend_borrowed(&dictionary, 10..dictionary.len());
     }
     assert_eq!(
         history.as_ptr(),
@@ -742,10 +742,10 @@ fn a_reservation_the_room_covers_keeps_bytes_borrowed() {
     let mut history = HistoryBuf::new();
     lay_out_history_and_table(&mut ws, &mut history, 256, &mut table, 16);
     // SAFETY: `dictionary` outlives every read of `history` below.
-    unsafe { history.extend_borrowed(&dictionary[..10]) };
+    unsafe { history.extend_borrowed(&dictionary, 0..10) };
     history.reserve(dictionary.len() - 10);
     // SAFETY: as above.
-    unsafe { history.extend_borrowed(&dictionary[10..]) };
+    unsafe { history.extend_borrowed(&dictionary, 10..dictionary.len()) };
     assert_eq!(
         history.as_ptr(),
         dictionary.as_ptr(),
@@ -759,7 +759,7 @@ fn a_reservation_the_room_covers_keeps_bytes_borrowed() {
     // Past the room, the reservation moves the bytes to a room of their own.
     let mut short = HistoryBuf::new();
     // SAFETY: `dictionary` outlives the borrow, which the reservation ends.
-    unsafe { short.extend_borrowed(&dictionary) };
+    unsafe { short.extend_borrowed(&dictionary, 0..dictionary.len()) };
     short.reserve(1 << 12);
     assert_ne!(short.as_ptr(), dictionary.as_ptr());
     assert!(short.capacity() >= dictionary.len() + (1 << 12));
@@ -776,7 +776,7 @@ fn a_write_copies_borrowed_bytes_in_first() {
     let mut history = HistoryBuf::new();
     lay_out_history_and_table(&mut ws, &mut history, 256, &mut table, 16);
     // SAFETY: `dictionary` outlives the borrow, which the append below ends.
-    unsafe { history.extend_borrowed(&dictionary) };
+    unsafe { history.extend_borrowed(&dictionary, 0..dictionary.len()) };
     history.extend_from_slice(b" + input");
     assert_ne!(history.as_ptr(), dictionary.as_ptr(), "copied in");
     assert_eq!(&history[..], b"dictionary + input");
@@ -784,7 +784,7 @@ fn a_write_copies_borrowed_bytes_in_first() {
     // A write in place copies too, and the source is never written.
     let mut other = HistoryBuf::new();
     // SAFETY: `dictionary` outlives the borrow, which the write below ends.
-    unsafe { other.extend_borrowed(&dictionary) };
+    unsafe { other.extend_borrowed(&dictionary, 0..dictionary.len()) };
     other[0] = b'D';
     assert_eq!(&other[..], b"Dictionary");
     assert_eq!(&dictionary[..], b"dictionary");
@@ -793,8 +793,8 @@ fn a_write_copies_borrowed_bytes_in_first() {
     let mut joined = HistoryBuf::new();
     // SAFETY: both slices outlive the borrow, which the second call ends.
     unsafe {
-        joined.extend_borrowed(&dictionary[..4]);
-        joined.extend_borrowed(b"-tail");
+        joined.extend_borrowed(&dictionary, 0..4);
+        joined.extend_borrowed(b"-tail", 0..5);
     }
     assert_eq!(&joined[..], b"dict-tail");
 }
@@ -806,7 +806,7 @@ fn borrowed_bytes_drain_in_place_and_release_by_copy() {
     let dictionary = b"0123456789".to_vec();
     let mut history = HistoryBuf::new();
     // SAFETY: `dictionary` outlives the borrow, which `release_borrowed` ends.
-    unsafe { history.extend_borrowed(&dictionary) };
+    unsafe { history.extend_borrowed(&dictionary, 0..dictionary.len()) };
     history.drain_front(4);
     assert_eq!(history.as_ptr(), dictionary[4..].as_ptr());
     assert_eq!(&history[..], b"456789");
@@ -829,7 +829,7 @@ fn borrowed_bytes_leaving_the_workspace_are_copied_out() {
     let mut history = HistoryBuf::new();
     lay_out_history_and_table(&mut ws, &mut history, 256, &mut table, 16);
     // SAFETY: `dictionary` outlives the borrow, which `leave_workspace` ends.
-    unsafe { history.extend_borrowed(&dictionary) };
+    unsafe { history.extend_borrowed(&dictionary, 0..dictionary.len()) };
     history.leave_workspace();
     drop(ws);
     drop(dictionary);
