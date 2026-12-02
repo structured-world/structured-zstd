@@ -2066,21 +2066,24 @@ fn restoring_a_snapshot_keeps_the_block_queue_allocation() {
         "the snapshot keeps its own"
     );
 
-    let queue = |len: usize| -> alloc::collections::VecDeque<usize> { (0..len).collect() };
     let mut live = RowMatchGenerator::new(1 << 16);
-    live.chunk_lens = queue(64);
+    live.chunk_lens = BlockLedger::from_slice(&entries);
     live.chunk_lens.clear();
-    let kept = live.chunk_lens.capacity();
+    let kept = live.chunk_lens.heap_capacity();
     let mut snapshot = RowMatchGenerator::new(1 << 16);
-    snapshot.chunk_lens = queue(2);
+    snapshot.chunk_lens = BlockLedger::from_slice(&entries[..2]);
     live.restore_snapshot(&mut snapshot);
-    assert_eq!(live.chunk_lens, queue(2));
+    assert_eq!(live.chunk_lens.to_vec(), entries[..2]);
     assert!(
-        live.chunk_lens.capacity() >= kept,
+        live.chunk_lens.heap_capacity() >= kept,
         "the row queue was reallocated at {} for a room of {kept}",
-        live.chunk_lens.capacity()
+        live.chunk_lens.heap_capacity()
     );
-    assert_eq!(snapshot.chunk_lens, queue(2), "the snapshot keeps its own");
+    assert_eq!(
+        snapshot.chunk_lens.to_vec(),
+        entries[..2],
+        "the snapshot keeps its own"
+    );
 }
 
 /// A stream that can fill its window lays out the window, what sliding leaves

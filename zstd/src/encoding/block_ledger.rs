@@ -100,13 +100,18 @@ impl BlockLedger {
     }
 
     /// Entries held.
-    #[cfg(test)]
+    #[inline]
     pub(crate) fn len(&self) -> usize {
         if self.spilled {
             self.spill.len()
         } else {
             self.len
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// The entries, oldest first.

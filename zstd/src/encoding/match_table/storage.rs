@@ -5,7 +5,6 @@
 //! cursors, the hash / hash3 / binary-tree pointer-pair tables, and the
 //! dictionary-priming flags.
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use super::super::Sequence;
@@ -231,7 +230,7 @@ pub(crate) struct MatchTable {
     /// deque tracks chunk boundaries for eviction and locates the
     /// current block (the back chunk) as a tail slice of `history`,
     /// so the live region is never duplicated.
-    pub(crate) chunk_lens: VecDeque<usize>,
+    pub(crate) chunk_lens: crate::encoding::block_ledger::BlockLedger,
     pub(crate) window_size: usize,
     /// Bytes at the tail of `history` read but not yet claimed by a block.
     /// Explicit rather than derived from `window_size`, since a primed
@@ -516,7 +515,7 @@ impl MatchTable {
     pub(crate) fn new(max_window_size: usize) -> Self {
         Self {
             max_window_size,
-            chunk_lens: VecDeque::new(),
+            chunk_lens: crate::encoding::block_ledger::BlockLedger::default(),
             window_size: 0,
             uncommitted_len: 0,
             history: HistoryBuf::new(),
@@ -1053,7 +1052,7 @@ impl MatchTable {
     /// the chunk-length deque, and any attached immutable dictionary tables.
     pub(crate) fn heap_size(&self) -> usize {
         use crate::encoding::dict_attach::DictTableHeap;
-        self.chunk_lens.capacity() * core::mem::size_of::<usize>()
+        self.chunk_lens.heap_capacity() * core::mem::size_of::<usize>()
             // The history and one buffer for the hash, chain and hash3 regions
             // together, each counted here only when it is not in a context's
             // workspace.
@@ -1281,7 +1280,7 @@ impl MatchTable {
     /// the most recent buffer in the rolling window — panics if no
     /// data has been committed yet.
     pub(crate) fn get_last_space(&self) -> &[u8] {
-        let last = *self.chunk_lens.back().unwrap();
+        let last = self.chunk_lens.back().unwrap();
         if self.borrowed_input.is_some() {
             return &self.live_history()[self.borrowed_end - last..];
         }
@@ -1293,7 +1292,7 @@ impl MatchTable {
     /// committed chunk in the live window, or an empty range at the window's
     /// end when none has been committed.
     pub(crate) fn current_block_range(&self) -> (usize, usize) {
-        let current_len = self.chunk_lens.back().copied().unwrap_or(0);
+        let current_len = self.chunk_lens.back().unwrap_or(0);
         (
             self.history_abs_start + self.window_size - current_len,
             current_len,

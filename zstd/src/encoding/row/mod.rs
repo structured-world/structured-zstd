@@ -11,7 +11,6 @@
 //! `pub(crate)` so `match_generator` can keep dispatching to
 //! `RowMatchGenerator` through the `row::` import path.
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use super::Sequence;
@@ -2690,7 +2689,7 @@ pub(crate) struct RowMatchGenerator {
     /// Per-committed-block lengths of the live window, mirroring the
     /// `HashChain` backend's `chunk_lens`. The block bytes themselves live
     /// only in the contiguous `history` mirror.
-    pub(crate) chunk_lens: VecDeque<usize>,
+    pub(crate) chunk_lens: crate::encoding::block_ledger::BlockLedger,
     pub(crate) window_size: usize,
     /// Bytes at the tail of `history` read but not yet claimed by a block.
     /// Explicit rather than derived from `window_size`, since a primed
@@ -2856,7 +2855,7 @@ impl RowMatchGenerator {
     pub(crate) fn new(max_window_size: usize) -> Self {
         Self {
             max_window_size,
-            chunk_lens: VecDeque::new(),
+            chunk_lens: crate::encoding::block_ledger::BlockLedger::default(),
             window_size: 0,
             uncommitted_len: 0,
             history: HistoryBuf::new(),
@@ -2938,7 +2937,7 @@ impl RowMatchGenerator {
     /// the chunk-length deque, and any attached dictionary row index.
     pub(crate) fn heap_size(&self) -> usize {
         use crate::encoding::dict_attach::DictTableHeap;
-        self.chunk_lens.capacity() * core::mem::size_of::<usize>()
+        self.chunk_lens.heap_capacity() * core::mem::size_of::<usize>()
             // The history and one buffer for whichever finder is live (the row
             // positions with the cursors and tags in its byte tail, or the
             // chain / tree hash and link tables), each counted here only when
@@ -3268,7 +3267,7 @@ impl RowMatchGenerator {
                 core::slice::from_raw_parts(ptr.add(block_start), block_end - block_start)
             };
         }
-        let last = *self.chunk_lens.back().unwrap();
+        let last = self.chunk_lens.back().unwrap();
         &self.history[self.history.len() - self.uncommitted_len - last
             ..self.history.len() - self.uncommitted_len]
     }
@@ -4033,7 +4032,7 @@ impl RowMatchGenerator {
         if let Some((start, end)) = self.borrowed_block {
             (self.history_abs_start + start, end - start)
         } else {
-            let current_len = *self.chunk_lens.back().unwrap();
+            let current_len = self.chunk_lens.back().unwrap();
             (
                 self.history_abs_start + self.window_size - current_len,
                 current_len,
