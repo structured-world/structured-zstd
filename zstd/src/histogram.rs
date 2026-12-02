@@ -36,51 +36,53 @@ fn count_bytes_parallel(data: &[u8], counts: &mut MaybeUninit<[usize; 256]>) -> 
         return count_bytes_scalar_zeroed(data, counts.write([0; 256]));
     }
 
-    let mut counting1 = [0u32; 256];
-    let mut counting2 = [0u32; 256];
-    let mut counting3 = [0u32; 256];
-    let mut counting4 = [0u32; 256];
+    // One array of four stripes, cleared as one region rather than four.
+    let mut stripes = [[0u32; 256]; 4];
     let mut index = 0usize;
 
-    if data.len() >= 16 {
-        let end = data.len() - 16;
-        while index <= end {
-            // SAFETY: loop condition guarantees we can read 16 bytes starting at
-            // `index`; read_unaligned matches upstream zstd-style lane loads.
-            let ptr = unsafe { data.as_ptr().add(index) };
-            let lane0 = u32::from_le(unsafe { core::ptr::read_unaligned(ptr.cast::<u32>()) });
-            let lane1 =
-                u32::from_le(unsafe { core::ptr::read_unaligned(ptr.add(4).cast::<u32>()) });
-            let lane2 =
-                u32::from_le(unsafe { core::ptr::read_unaligned(ptr.add(8).cast::<u32>()) });
-            let lane3 =
-                u32::from_le(unsafe { core::ptr::read_unaligned(ptr.add(12).cast::<u32>()) });
+    // Each word is counted right after it is loaded, the next one loaded ahead
+    // of it, as upstream counts (`HIST_count_parallel_wksp`'s `cached`): with
+    // all four of a step's words loaded and split first, their sixteen indices
+    // were live at once and one of them spilled to the stack every step.
+    macro_rules! count_word {
+        ($word:expr) => {{
+            let word: u32 = $word;
+            stripes[0][(word & 0xFF) as usize] += 1;
+            stripes[1][((word >> 8) & 0xFF) as usize] += 1;
+            stripes[2][((word >> 16) & 0xFF) as usize] += 1;
+            stripes[3][(word >> 24) as usize] += 1;
+        }};
+    }
+    // SAFETY (every load below): `index + 4 <= data.len()` where it is read.
+    let load = |at: usize| {
+        u32::from_le(unsafe { core::ptr::read_unaligned(data.as_ptr().add(at).cast::<u32>()) })
+    };
+    if data.len() >= 20 {
+        let mut cached = load(0);
+        index = 4;
+        // Four words a step, each step reading at most up to `index + 16`,
+        // so the last one ends four bytes short of the end at the latest.
+        while index + 16 <= data.len() {
+            let word = cached;
+            cached = load(index);
+            count_word!(word);
+            let word = cached;
+            cached = load(index + 4);
+            count_word!(word);
+            let word = cached;
+            cached = load(index + 8);
+            count_word!(word);
+            let word = cached;
+            cached = load(index + 12);
+            count_word!(word);
             index += 16;
-
-            counting1[(lane0 & 0xFF) as usize] += 1;
-            counting2[((lane0 >> 8) & 0xFF) as usize] += 1;
-            counting3[((lane0 >> 16) & 0xFF) as usize] += 1;
-            counting4[(lane0 >> 24) as usize] += 1;
-
-            counting1[(lane1 & 0xFF) as usize] += 1;
-            counting2[((lane1 >> 8) & 0xFF) as usize] += 1;
-            counting3[((lane1 >> 16) & 0xFF) as usize] += 1;
-            counting4[(lane1 >> 24) as usize] += 1;
-
-            counting1[(lane2 & 0xFF) as usize] += 1;
-            counting2[((lane2 >> 8) & 0xFF) as usize] += 1;
-            counting3[((lane2 >> 16) & 0xFF) as usize] += 1;
-            counting4[(lane2 >> 24) as usize] += 1;
-
-            counting1[(lane3 & 0xFF) as usize] += 1;
-            counting2[((lane3 >> 8) & 0xFF) as usize] += 1;
-            counting3[((lane3 >> 16) & 0xFF) as usize] += 1;
-            counting4[(lane3 >> 24) as usize] += 1;
         }
+        // The word loaded ahead is not counted yet.
+        index -= 4;
     }
 
     while index < data.len() {
-        counting1[data[index] as usize] += 1;
+        stripes[0][data[index] as usize] += 1;
         index += 1;
     }
 
@@ -91,7 +93,8 @@ fn count_bytes_parallel(data: &[u8], counts: &mut MaybeUninit<[usize; 256]>) -> 
     let out = counts.as_mut_ptr().cast::<usize>();
     let mut largest = 0u32;
     for symbol in 0..256 {
-        let count = counting1[symbol] + counting2[symbol] + counting3[symbol] + counting4[symbol];
+        let count =
+            stripes[0][symbol] + stripes[1][symbol] + stripes[2][symbol] + stripes[3][symbol];
         largest = largest.max(count);
         // SAFETY: `symbol < 256`, inside the array `counts` points at.
         unsafe { out.add(symbol).write(count as usize) };
