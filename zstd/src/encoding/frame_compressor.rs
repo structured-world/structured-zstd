@@ -2920,6 +2920,7 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         total += self.state.retained_scratch_heap_size();
         total += self.state.seen_content.heap_size();
         total += self.state.captured_parse_heap_size();
+        total += self.dict_params.heap_size();
         // A borrowed dictionary belongs to its owner, as upstream's
         // ZSTD_sizeof_CCtx counts a local dictionary and not a referenced CDict.
         if D::OWNED {

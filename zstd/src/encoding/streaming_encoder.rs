@@ -720,6 +720,7 @@ impl<M: Matcher> CompressionContext<M> {
         total += self.state.seen_content.heap_size();
         total += self.state.captured_parse_heap_size();
         total += self.encoded_scratch.capacity();
+        total += self.dict_params.heap_size();
         total += self
             .dictionary
             .as_ref()

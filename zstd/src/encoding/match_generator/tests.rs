@@ -6169,13 +6169,16 @@ fn a_driver_moved_into_a_context_releases_its_own_workspace() {
     let mut driver = MatchGeneratorDriver::new(1 << 17, 1);
     driver.reset(CompressionLevel::Level(3));
     assert!(
-        driver.own_workspace.capacity() > 0,
+        driver
+            .own_workspace
+            .as_deref()
+            .is_some_and(|own| own.capacity() > 0),
         "a reset on its own lays the driver out in a workspace of its own",
     );
     let mut context = Workspace::new();
     context.begin_layout(1 << 17, no_trailing, IngestPlan::Stream);
     driver.reset_in_workspace(CompressionLevel::Level(3), &mut context);
-    assert_eq!(driver.own_workspace.capacity(), 0);
+    assert!(driver.own_workspace.is_none());
     // The driver still works from the context's workspace.
     driver.commit_input(b"abcabcabcabcabcabcabcabc");
     let mut sequences = 0;
@@ -6194,10 +6197,13 @@ fn a_driver_counts_its_own_workspace_and_not_a_contexts() {
         let mut driver = MatchGeneratorDriver::new(1 << 17, 1);
         driver.reset(level);
         let own = driver.heap_size();
+        let own_workspace = driver
+            .own_workspace
+            .as_deref()
+            .map_or(0, Workspace::heap_bytes);
         assert!(
-            own >= driver.own_workspace.heap_bytes() && driver.own_workspace.heap_bytes() > 0,
-            "{level:?}: {own} bytes reported for a workspace of {}",
-            driver.own_workspace.heap_bytes(),
+            own >= own_workspace && own_workspace > 0,
+            "{level:?}: {own} bytes reported for a workspace of {own_workspace}",
         );
 
         let mut context = Workspace::new();

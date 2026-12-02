@@ -495,7 +495,10 @@ pub struct MatchGeneratorDriver {
     /// Where the tables live when the driver is reset on its own through
     /// [`Matcher::reset`]; inside a compression context they live in the
     /// context's workspace instead and this stays empty.
-    own_workspace: crate::encoding::workspace::Workspace,
+    ///
+    /// Boxed: a driver inside a context never uses it, and inline it was room
+    /// every compressor built for one frame zeroed and moved for nothing.
+    own_workspace: Option<alloc::boxed::Box<crate::encoding::workspace::Workspace>>,
     /// Whether this frame's input, handed over as one slice, is scanned in
     /// place rather than copied into the history. Decided at the reset,
     /// because it decides how large the history is laid out.
@@ -844,7 +847,7 @@ impl MatchGeneratorDriver {
             borrowed_len: 0,
             primed: None,
             primed_spare: None,
-            own_workspace: crate::encoding::workspace::Workspace::new(),
+            own_workspace: None,
             frame_in_place: false,
             #[cfg(feature = "ldm")]
             ldm: None,
@@ -1508,7 +1511,15 @@ impl Matcher for MatchGeneratorDriver {
         let produced = self.producer.as_ref().map_or(0, |slot| {
             slot.parse.capacity() * core::mem::size_of::<ExternalSequence>()
         });
-        self.storage.heap_size() + snapshot + self.own_workspace.heap_bytes() + ldm + produced
+        self.storage.heap_size()
+            + snapshot
+            // The box itself is on the heap too.
+            + self.own_workspace.as_deref().map_or(0, |own| {
+                own.heap_bytes() + core::mem::size_of::<crate::encoding::workspace::Workspace>()
+            })
+            + ldm
+            + produced
+            + self.dict_params.heap_size()
     }
 
     fn clear_param_overrides(&mut self) {
@@ -1522,7 +1533,9 @@ impl Matcher for MatchGeneratorDriver {
         // Driven directly, it takes blocks of any size up to the format's, so
         // that is the block its history leaves room for; it carves no block
         // buffers of its own.
-        let mut own = core::mem::take(&mut self.own_workspace);
+        let mut own = self.own_workspace.take().unwrap_or_else(|| {
+            alloc::boxed::Box::new(crate::encoding::workspace::Workspace::new())
+        });
         own.begin_layout(
             crate::common::MAX_BLOCK_SIZE as usize,
             crate::encoding::workspace::no_trailing,
@@ -1530,7 +1543,7 @@ impl Matcher for MatchGeneratorDriver {
         );
         self.reset_in_workspace(level, &mut own);
         own.release_retired();
-        self.own_workspace = own;
+        self.own_workspace = Some(own);
     }
 
     fn reset_in_workspace(
@@ -2180,7 +2193,7 @@ impl Matcher for MatchGeneratorDriver {
         // before it joined a context still holds the workspace it used then,
         // which nothing points into any more; on its own the field is empty
         // here, since `reset` has it out for the call.
-        self.own_workspace = crate::encoding::workspace::Workspace::new();
+        self.own_workspace = None;
     }
 
     // Dictionary entry points forward to the `dict_prime` child module, which
