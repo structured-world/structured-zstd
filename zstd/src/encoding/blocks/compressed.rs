@@ -1912,7 +1912,7 @@ fn fse_section_bits_for_mode(
             // New table built from these very counts — `fse_bit_cost` is
             // strictly more accurate than the `entropy_cost` proxy here.
             fse_bit_cost(counts, max_symbol, t).unwrap_or_else(|| {
-                let total: usize = counts[..=max_symbol].iter().sum();
+                let total: usize = counts[..=max_symbol].iter().map(|&c| c as usize).sum();
                 entropy_cost(counts, max_symbol, total)
             }) + t.acc_log() as usize
         }
@@ -2184,8 +2184,10 @@ fn emit_single_sequence_block<M: Matcher, K: EncodeTier>(
 /// under 128 slots between them.
 const SEQUENCE_CODE_SLOTS: usize = 64;
 
-/// Occurrences of each code of one sequence stream.
-type SequenceHistogram = [usize; SEQUENCE_CODE_SLOTS];
+/// Occurrences of each code of one sequence stream. `u32`, as upstream counts
+/// (`unsigned count[]`): a block holds at most 2^17 sequences, and the
+/// narrower slot halves what every block clears, sums and scans.
+type SequenceHistogram = [u32; SEQUENCE_CODE_SLOTS];
 
 /// The three sequence-code histograms, passed as one argument so the pass that
 /// fills them stays under the register-pressure of six.
@@ -2711,6 +2713,7 @@ fn entropy_cost(counts: &SequenceHistogram, max_symbol: usize, total: usize) -> 
         if count == 0 {
             continue;
         }
+        let count = count as usize;
         let mut norm = 256 * count / total;
         if norm == 0 {
             norm = 1;
@@ -2744,7 +2747,7 @@ fn cross_entropy_cost(
         if norm_256 == 0 || norm_256 >= 256 {
             return None;
         }
-        cost += count * INVERSE_PROBABILITY_LOG_256[norm_256];
+        cost += count as usize * INVERSE_PROBABILITY_LOG_256[norm_256];
     }
     Some(cost >> 8)
 }
@@ -2783,7 +2786,7 @@ fn fse_bit_cost(counts: &SequenceHistogram, max_symbol: usize, table: &FSETable)
         if bit_cost >= bad_cost {
             return None;
         }
-        cost += count * bit_cost;
+        cost += count as usize * bit_cost;
     }
     Some(cost >> 8)
 }
@@ -2899,7 +2902,7 @@ fn choose_table_from_counts<'a>(
             }
             let default_log = default_table.acc_log() as usize;
             let min_for_new_table = ((1usize << default_log) * (10 - rank)) >> 3;
-            let most_frequent = counts[..=max_symbol].iter().copied().max().unwrap_or(0);
+            let most_frequent = counts[..=max_symbol].iter().copied().max().unwrap_or(0) as usize;
             if total < min_for_new_table || most_frequent < (total >> (default_log - 1)) {
                 return FseTableMode::Predefined(default_table);
             }

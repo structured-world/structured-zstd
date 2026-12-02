@@ -264,7 +264,7 @@ fn fse_header_pricing_rejects_single_sample_histogram() {
     // table. Header pricing must trip the same `total > 1` guard as the
     // builder it mirrors, rather than fall through into table-log /
     // normalization arithmetic that underflows on `total <= 1`.
-    let _ = fse_encoder::fse_header_bits_for_counts(&[1], 9, false);
+    let _ = fse_encoder::fse_header_bits_for_counts(&[1usize], 9, false);
 }
 
 #[test]

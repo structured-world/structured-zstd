@@ -712,9 +712,46 @@ pub(crate) fn build_table_from_symbol_counts(
     build_table_from_counts(counts, max_log, avoid_0_numbit)
 }
 
+/// A histogram entry a table can be built from: the sequence-code histograms
+/// count in `u32`, as upstream's (`unsigned count[]`), which halves what a
+/// block clears and reads; the byte-wide ones keep `usize`.
+pub(crate) trait SymbolCount: Copy {
+    /// The count as an index-width integer.
+    fn get(self) -> usize;
+}
+
+impl SymbolCount for u32 {
+    #[inline(always)]
+    fn get(self) -> usize {
+        self as usize
+    }
+}
+
+impl SymbolCount for usize {
+    #[inline(always)]
+    fn get(self) -> usize {
+        self
+    }
+}
+
+/// Sum of a histogram.
+#[inline(always)]
+fn count_total<C: SymbolCount>(counts: &[C]) -> usize {
+    counts.iter().map(|&count| count.get()).sum()
+}
+
+/// The highest symbol with a non-zero count, 0 for none.
+#[inline(always)]
+fn highest_counted<C: SymbolCount>(counts: &[C]) -> usize {
+    counts
+        .iter()
+        .rposition(|&count| count.get() > 0)
+        .unwrap_or_default()
+}
+
 /// `build_table_from_symbol_counts` writing into a caller-owned table.
-pub(crate) fn build_table_from_symbol_counts_into(
-    counts: &[usize],
+pub(crate) fn build_table_from_symbol_counts_into<C: SymbolCount>(
+    counts: &[C],
     max_log: u8,
     avoid_0_numbit: bool,
     out: &mut FSETable,
@@ -735,16 +772,13 @@ pub(crate) fn build_table_from_symbol_counts_into(
 /// last sequence (an index into `counts`, `<= max_symbol`). `use_low_prob_count`
 /// follows `nbSeq_1` exactly as upstream's `ZSTD_useLowProbCount(nbSeq_1)`.
 pub(crate) fn build_seq_ctable_into(
-    counts: &mut [usize],
+    counts: &mut [u32],
     max_log: u8,
     last_code: usize,
     out: &mut FSETable,
 ) {
-    let total = counts.iter().sum::<usize>();
-    let max_symbol = counts
-        .iter()
-        .rposition(|&count| count > 0)
-        .unwrap_or_default();
+    let total = count_total(counts);
+    let max_symbol = highest_counted(counts);
     // Derived from the full nbSeq, matching upstream (the adjustment touches only
     // the normalized distribution, never the table-log).
     let table_log = optimal_table_log(max_log, total, max_symbol, 2);
@@ -826,13 +860,13 @@ fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) 
 }
 
 /// `build_table_from_counts` writing into a caller-owned table.
-pub(crate) fn build_table_from_counts_into(
-    counts: &[usize],
+pub(crate) fn build_table_from_counts_into<C: SymbolCount>(
+    counts: &[C],
     max_log: u8,
     avoid_0_numbit: bool,
     out: &mut FSETable,
 ) {
-    let total = counts.iter().sum::<usize>();
+    let total = count_total(counts);
     // FSE table construction needs at least two samples in the histogram.
     // A single-distinct-symbol histogram (e.g. `[N, 0, ...]`) with `total
     // >= 2` is still acceptable here — some internal fallback paths feed
@@ -842,10 +876,7 @@ pub(crate) fn build_table_from_counts_into(
         total > 1,
         "FSE table requires at least 2 samples in the histogram (got {total})"
     );
-    let max_symbol = counts
-        .iter()
-        .rposition(|&count| count > 0)
-        .unwrap_or_default();
+    let max_symbol = highest_counted(counts);
     let table_log = optimal_table_log(max_log, total, max_symbol, 2);
     let mut probs_buf = [MaybeUninit::<i32>::uninit(); 256];
     let probs = zeroed_prefix(&mut probs_buf, counts.len());
@@ -913,12 +944,12 @@ fn ncount_header_bits(len: usize, prob: impl Fn(usize) -> i32, acc_log: u8) -> u
 /// `table_header_bits()` would, so the table-mode selection stays
 /// byte-identical while skipping the state-table build for candidates that
 /// lose to the predefined / repeated table.
-pub(crate) fn fse_header_bits_for_counts(
-    counts: &[usize],
+pub(crate) fn fse_header_bits_for_counts<C: SymbolCount>(
+    counts: &[C],
     max_log: u8,
     avoid_0_numbit: bool,
 ) -> usize {
-    let total = counts.iter().sum::<usize>();
+    let total = count_total(counts);
     // Mirror `build_table_from_counts`'s contract: pricing must reject the
     // same inputs the builder rejects. A histogram with fewer than two
     // samples cannot form a valid FSE table, and the table-log selection
@@ -929,10 +960,7 @@ pub(crate) fn fse_header_bits_for_counts(
         total > 1,
         "FSE table requires at least 2 samples in the histogram (got {total})"
     );
-    let max_symbol = counts
-        .iter()
-        .rposition(|&count| count > 0)
-        .unwrap_or_default();
+    let max_symbol = highest_counted(counts);
     let table_log = optimal_table_log(max_log, total, max_symbol, 2);
     let mut probs_buf = [MaybeUninit::<i32>::uninit(); 256];
     let probs = zeroed_prefix(&mut probs_buf, counts.len());
@@ -975,10 +1003,10 @@ pub(crate) fn optimal_table_log(
     table_log.clamp(5, 12)
 }
 
-fn normalize_counts(
+fn normalize_counts<C: SymbolCount>(
     normalized: &mut [i32],
     table_log: u8,
-    counts: &[usize],
+    counts: &[C],
     total: usize,
     max_symbol: usize,
     use_low_prob_count: bool,
@@ -1003,6 +1031,7 @@ fn normalize_counts(
         .zip(&counts[..live])
         .enumerate()
     {
+        let count = count.get();
         if count == 0 {
             *slot = 0;
         } else if count <= low_threshold {
@@ -1048,10 +1077,10 @@ fn normalize_counts(
     );
 }
 
-fn normalize_m2(
+fn normalize_m2<C: SymbolCount>(
     normalized: &mut [i32],
     table_log: u8,
-    counts: &[usize],
+    counts: &[C],
     mut total: usize,
     max_symbol: usize,
     low_prob_count: i32,
@@ -1062,7 +1091,7 @@ fn normalize_m2(
     let mut distributed = 0usize;
 
     for symbol in 0..=max_symbol {
-        let count = counts[symbol];
+        let count = counts[symbol].get();
         if count == 0 {
             normalized[symbol] = 0;
         } else if count <= low_threshold {
@@ -1086,10 +1115,10 @@ fn normalize_m2(
     if total / to_distribute > low_one {
         low_one = (total * 3) / (to_distribute * 2);
         for symbol in 0..=max_symbol {
-            if normalized[symbol] == NOT_YET_ASSIGNED && counts[symbol] <= low_one {
+            if normalized[symbol] == NOT_YET_ASSIGNED && counts[symbol].get() <= low_one {
                 normalized[symbol] = 1;
                 distributed += 1;
-                total -= counts[symbol];
+                total -= counts[symbol].get();
             }
         }
         to_distribute = (1usize << table_log) - distributed;
@@ -1098,7 +1127,7 @@ fn normalize_m2(
     if distributed == max_symbol + 1 {
         let max_symbol = counts
             .iter()
-            .copied()
+            .map(|&count| count.get())
             .take(max_symbol + 1)
             .enumerate()
             .max_by_key(|&(_, count)| count)
@@ -1126,7 +1155,7 @@ fn normalize_m2(
     let mut tmp_total = mid;
     for symbol in 0..=max_symbol {
         if normalized[symbol] == NOT_YET_ASSIGNED {
-            let end = tmp_total + counts[symbol] as u64 * r_step;
+            let end = tmp_total + counts[symbol].get() as u64 * r_step;
             let start_bucket = tmp_total >> v_step_log;
             let end_bucket = end >> v_step_log;
             let weight = end_bucket - start_bucket;

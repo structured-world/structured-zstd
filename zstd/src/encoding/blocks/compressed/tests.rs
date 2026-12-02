@@ -1526,7 +1526,7 @@ fn a_dictionary_table_with_a_gap_repeats_only_for_a_block_that_avoids_it() {
     for (code_one, repeats) in [(0usize, true), (3, false)] {
         let mut counts: SequenceHistogram = [0; SEQUENCE_CODE_SLOTS];
         counts[0] = 4;
-        counts[1] = code_one;
+        counts[1] = code_one as u32;
         counts[2] = 6;
         let total = 10 + code_one;
         let mut slot = None;
@@ -2115,7 +2115,7 @@ fn sequence_code_counts_are_exact_in_either_counting_path() {
                 of: &mut of,
             },
         );
-        let mut want = [[0usize; SEQUENCE_CODE_SLOTS]; 3];
+        let mut want: [SequenceHistogram; 3] = [[0; SEQUENCE_CODE_SLOTS]; 3];
         let mut want_max = (0usize, 0usize, 0usize);
         for seq in &sequences {
             let (l, m, o) = (
