@@ -729,6 +729,43 @@ fn borrowed_bytes_are_read_in_place_across_layouts() {
     );
 }
 
+// A dictionary primed in chunks reserves room before each one, as a matcher's
+// fill does; a reservation the room already covers is no write, so the next
+// contiguous chunk is still borrowed and nothing is copied. A reservation the
+// room cannot cover copies the bytes in at once, and writes after either still
+// see every byte.
+#[test]
+fn a_reservation_the_room_covers_keeps_bytes_borrowed() {
+    let dictionary = b"dictionary bytes, primed in two chunks".to_vec();
+    let mut ws = Workspace::new();
+    let mut table: Table<u32> = Table::empty();
+    let mut history = HistoryBuf::new();
+    lay_out_history_and_table(&mut ws, &mut history, 256, &mut table, 16);
+    // SAFETY: `dictionary` outlives every read of `history` below.
+    unsafe { history.extend_borrowed(&dictionary[..10]) };
+    history.reserve(dictionary.len() - 10);
+    // SAFETY: as above.
+    unsafe { history.extend_borrowed(&dictionary[10..]) };
+    assert_eq!(
+        history.as_ptr(),
+        dictionary.as_ptr(),
+        "a reservation within the room copied the borrowed bytes"
+    );
+    history.extend_from_slice(b" + input");
+    assert_ne!(history.as_ptr(), dictionary.as_ptr(), "the write copied in");
+    assert_eq!(&history[..dictionary.len()], &dictionary[..]);
+    assert_eq!(&history[dictionary.len()..], b" + input");
+
+    // Past the room, the reservation moves the bytes to a room of their own.
+    let mut short = HistoryBuf::new();
+    // SAFETY: `dictionary` outlives the borrow, which the reservation ends.
+    unsafe { short.extend_borrowed(&dictionary) };
+    short.reserve(1 << 12);
+    assert_ne!(short.as_ptr(), dictionary.as_ptr());
+    assert!(short.capacity() >= dictionary.len() + (1 << 12));
+    assert_eq!(&short[..], &dictionary[..]);
+}
+
 // The first write copies borrowed bytes into the room and leaves what they
 // were borrowed from as it was; bytes held stay the same.
 #[test]
@@ -781,20 +818,22 @@ fn borrowed_bytes_drain_in_place_and_release_by_copy() {
     assert!(history.is_empty());
 }
 
-// A history leaving the workspace keeps borrowed bytes borrowed, and the first
-// write afterwards takes a room of its own.
+// A history leaving the workspace copies borrowed bytes into a room of its
+// own: they are borrowed from the context's dictionary, which the matcher does
+// not take along, so they must outlive both the workspace and the dictionary.
 #[test]
-fn borrowed_bytes_leaving_the_workspace_need_no_room() {
+fn borrowed_bytes_leaving_the_workspace_are_copied_out() {
     let dictionary = b"dictionary".to_vec();
     let mut ws = Workspace::new();
     let mut table: Table<u32> = Table::empty();
     let mut history = HistoryBuf::new();
     lay_out_history_and_table(&mut ws, &mut history, 256, &mut table, 16);
-    // SAFETY: `dictionary` outlives the borrow, which the push below ends.
+    // SAFETY: `dictionary` outlives the borrow, which `leave_workspace` ends.
     unsafe { history.extend_borrowed(&dictionary) };
     history.leave_workspace();
     drop(ws);
-    assert_eq!(history.as_ptr(), dictionary.as_ptr());
+    drop(dictionary);
+    assert_eq!(&history[..], b"dictionary");
     history.push(b'!');
     assert_eq!(&history[..], b"dictionary!");
     assert_eq!(history.owned_bytes(), history.capacity());
