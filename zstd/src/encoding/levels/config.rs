@@ -1232,11 +1232,13 @@ impl DictParamsMemo {
         {
             return *answer;
         }
-        if let Some(&(kept, answer)) = shared.get()
-            && kept == key
+        // The dictionary's answer is read in place, not copied into the memo:
+        // it stays there for this compressor's next frame as for any other, so
+        // a copy would only cost a compressor built per frame its whole size.
+        if let Some((kept, answer)) = shared.get()
+            && *kept == key
         {
-            self.0 = Some((key, answer));
-            return answer;
+            return *answer;
         }
         let answer = resolve_level_params_with_dict(level, source_size, sizes, overrides);
         self.0 = Some((key, answer));
