@@ -1215,14 +1215,18 @@ impl HuffmanTable {
     ) -> Option<Self> {
         debug_assert!(leaves.len() > 1 && alphabet_len <= MAX_HUFFMAN_ALPHABET);
         let mut nb_bits_of = [0u8; MAX_HUFFMAN_ALPHABET];
-        let mut per_nb_bits = [0u16; 13];
+        // Sixteen ranks for thirteen lengths: a length masked to four bits
+        // indexes them with no bounds check in either loop below, where one
+        // per leaf and one per symbol stood (a length is at most `table_log`,
+        // twelve).
+        let mut per_nb_bits = [0u16; 16];
         // What the code costs is read in the pass that lays the lengths out,
         // so asking whether to go on adds one product a leaf to it.
         let mut payload_bits = 0usize;
         for leaf in leaves {
             debug_assert!((1..=table_log).contains(&(leaf.nb_bits as usize)));
             nb_bits_of[leaf.symbol as usize] = leaf.nb_bits;
-            per_nb_bits[leaf.nb_bits as usize] += 1;
+            per_nb_bits[usize::from(leaf.nb_bits & 15)] += 1;
             payload_bits += leaf.count as usize * leaf.nb_bits as usize;
         }
         if refuse(&CodeShape {
@@ -1235,7 +1239,7 @@ impl HuffmanTable {
             return None;
         }
         let mut table = Self::emptied(spare.take(), alphabet_len, table_log);
-        let mut val_per_rank = [0u16; 13];
+        let mut val_per_rank = [0u16; 16];
         let mut min = 0u16;
         for nb_bits in (1..=table_log).rev() {
             val_per_rank[nb_bits] = min;
@@ -1250,8 +1254,9 @@ impl HuffmanTable {
             // them the empty code with no branch on presence (upstream zstd
             // `HUF_buildCTableFromTree` walks every symbol through
             // `valPerRank` the same way).
-            let value = val_per_rank[nb_bits as usize];
-            val_per_rank[nb_bits as usize] += u16::from(nb_bits != 0);
+            let rank = usize::from(nb_bits & 15);
+            let value = val_per_rank[rank];
+            val_per_rank[rank] += u16::from(nb_bits != 0);
             *slot = super::huf_cstream::pack_huf_celt(value as u32, nb_bits);
         }
         Some(table)
@@ -1867,8 +1872,9 @@ fn build_limited_weights(counts: &[usize], max_nb_bits: usize) -> WeightBuf {
 pub(crate) struct CodeShape {
     /// Bits the counted symbols take under the code.
     pub(crate) payload_bits: usize,
-    /// How many symbols take each code length.
-    per_nb_bits: [u16; 13],
+    /// How many symbols take each code length (thirteen used, padded to
+    /// sixteen so a masked length indexes it unchecked).
+    per_nb_bits: [u16; 16],
     /// The code length of the alphabet's last symbol, 0 when it does not
     /// occur. A description lists a weight for every symbol below it.
     last_nb_bits: u8,
