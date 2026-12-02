@@ -75,7 +75,7 @@ impl MatchGeneratorDriver {
     ///
     /// With `borrow`, the history holds `dict_content` by reference rather
     /// than by copy until a write copies it in (see
-    /// [`HistoryBuf::extend_borrowed`]): a frame read in place never copies
+    /// [`crate::encoding::workspace::HistoryBuf::extend_borrowed`]): a frame read in place never copies
     /// the dictionary, as upstream reads an attached `CDict` from its own
     /// buffer.
     ///
