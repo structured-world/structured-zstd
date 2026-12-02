@@ -1967,17 +1967,22 @@ impl WeightScratch {
         unsafe { self.weight_fse_table[0].assume_init_mut() }
     }
 
-    /// Lays the description's FSE table out in the open `workspace`, for the
-    /// frame being laid out, when the layout took the fresh-page room asked
-    /// for it ([`Self::workspace_bytes`]): there it already reads as a blank
-    /// table (every field of [`fse_encoder::FSETable::blank`] is zero) and is
-    /// not written first, since clearing four kibibytes faults in pages the
-    /// description's few symbols never reach. Otherwise the table keeps the
-    /// allocation it has, as before, cleared on first use.
+    /// Lays the description's FSE table out in the open `workspace`, in the
+    /// back room asked for it ([`Self::workspace_bytes`]), so a context built
+    /// per frame takes no allocation for it. On fresh pages it already reads as
+    /// a blank table (every field of [`fse_encoder::FSETable::blank`] is zero)
+    /// and is not written first, since clearing four kibibytes faults in pages
+    /// the description's few symbols never reach; where an earlier layout left
+    /// the table built it stays as it is; otherwise it is cleared on first use.
     pub(crate) fn bind(&mut self, workspace: &mut Workspace) {
-        if self.weight_fse_table.bind_fresh_room(workspace, 1) {
-            // Zero bytes are a blank table.
-            self.weight_fse_ready = true;
+        if let Some(room) = self.weight_fse_table.bind_back_room(workspace, 1) {
+            match room {
+                // Zero bytes are a blank table.
+                crate::encoding::workspace::BackRoom::Zeroed => self.weight_fse_ready = true,
+                // A table an earlier build left: valid, as ready as it was.
+                crate::encoding::workspace::BackRoom::Kept => {}
+                crate::encoding::workspace::BackRoom::Unwritten => self.weight_fse_ready = false,
+            }
         } else if self.weight_fse_table.owned_bytes() == 0 {
             // No room this frame: a room of an earlier layout must not outlive
             // it, so the table takes one of its own on first use and keeps it.
@@ -1995,8 +2000,7 @@ impl WeightScratch {
         }
     }
 
-    /// Fresh-page room [`Self::bind`] carves
-    /// ([`Workspace::reserve_on_fresh_pages`]).
+    /// Back room [`Self::bind`] carves ([`Workspace::reserve_back_room`]).
     pub(crate) fn workspace_bytes() -> usize {
         crate::encoding::workspace::region_bytes::<fse_encoder::FSETable>(1)
     }

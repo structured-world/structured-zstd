@@ -120,9 +120,8 @@ pub struct Workspace {
     /// The open layout made the allocation zeroed, on fresh pages, so its
     /// regions hold zeros until their holders write them.
     zeroed: bool,
-    /// Bytes the context asked to add to the trailing part only when the
-    /// layout lands on fresh pages anyway ([`Self::reserve_on_fresh_pages`]),
-    /// and whether the open layout added them.
+    /// Bytes the context asked to add at the back of the layout
+    /// ([`Self::reserve_back_room`]), and whether the open layout added them.
     fresh_extra: usize,
     fresh_extra_open: bool,
     /// Zero tables [`Self::table_after`] wrote on fresh pages, which their
@@ -258,33 +257,29 @@ impl Workspace {
         self.open = false;
     }
 
-    /// Asks the layout being begun for `bytes` more at the back, taken only
-    /// when it lands on fresh pages without them: there a region left
-    /// unwritten costs nothing, while on a smaller layout the extra bytes alone
-    /// can add a page to every frame. [`Self::fresh_room`] hands them out.
+    /// Asks the layout being begun for `bytes` more at the back, in the same
+    /// allocation as the rest of it rather than one of their own.
+    /// [`Self::back_room`] hands them out.
     ///
     /// # Panics
     ///
     /// Panics when the layout is already open.
-    pub(crate) fn reserve_on_fresh_pages(&mut self, bytes: usize) {
-        assert!(
-            !self.open,
-            "fresh-page room is asked for before the layout opens"
-        );
+    pub(crate) fn reserve_back_room(&mut self, bytes: usize) {
+        assert!(!self.open, "back room is asked for before the layout opens");
         self.fresh_extra = bytes;
     }
 
-    /// `count` values from the room [`Self::reserve_on_fresh_pages`] asked
-    /// for, unwritten and zero (they are on fresh pages), when the open layout
-    /// took it and allocated anew; `None` otherwise.
-    pub(crate) fn fresh_room<T>(&mut self, count: usize) -> Option<Region<T>> {
-        if !(self.fresh_extra_open && self.zeroed) {
+    /// `count` values from the room [`Self::reserve_back_room`] asked for,
+    /// unwritten, with whether they are zero (the layout allocated anew on
+    /// fresh pages); `None` when no room was asked for or it was handed out.
+    pub(crate) fn back_room<T>(&mut self, count: usize) -> Option<(Region<T>, bool)> {
+        if !self.fresh_extra_open {
             return None;
         }
         let bytes = region_bytes::<T>(count);
         assert!(
             bytes <= self.fresh_extra,
-            "fresh-page room asked for more than was reserved"
+            "back room asked for more than was reserved"
         );
         self.fresh_extra_open = false;
         assert!(
@@ -292,7 +287,7 @@ impl Workspace {
             "workspace sized below its layout"
         );
         self.back -= bytes;
-        Some(self.region_at::<T>(self.back, count))
+        Some((self.region_at::<T>(self.back, count), self.zeroed))
     }
 
     /// Raises the shortest match the frame's sequences carry, for a match
@@ -367,11 +362,10 @@ impl Workspace {
                 self.sequence_floor,
             ))
             .expect("workspace size overflows usize");
-        // The fresh-page room joins only a layout already on fresh pages.
-        self.fresh_extra_open = self.fresh_extra > 0
-            && SYSTEM_ALLOCATOR
-            && total >= FRESH_PAGES_FROM
-            && total.checked_add(self.fresh_extra).is_some();
+        // The back room joins every layout: a holder without it would take an
+        // allocation of its own each frame instead.
+        self.fresh_extra_open =
+            self.fresh_extra > 0 && total.checked_add(self.fresh_extra).is_some();
         if self.fresh_extra_open {
             total += self.fresh_extra;
         }
@@ -857,6 +851,17 @@ impl<T: Copy> Region<T> {
     }
 }
 
+/// What a table laid out in the back room ([`Table::bind_back_room`]) holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BackRoom {
+    /// Zero bytes: the layout allocated anew on fresh pages.
+    Zeroed,
+    /// What the holder wrote there in an earlier layout, untouched since.
+    Kept,
+    /// Bytes nobody has written for the holder; it writes before reading.
+    Unwritten,
+}
+
 /// A match-finder table: a region of the context's workspace, or an allocation
 /// of its own for a copy that must outlive a layout (a dictionary snapshot, a
 /// table a caller built by hand).
@@ -976,18 +981,31 @@ impl<T: Copy> Table<MaybeUninit<T>> {
         self.own = Vec::new();
     }
 
-    /// Lays the table out in the room [`Workspace::reserve_on_fresh_pages`]
-    /// asked for, when the open layout took it: `count` values, zero bytes on
-    /// fresh pages. Returns `false`, leaving the table as it was, otherwise.
-    pub(crate) fn bind_fresh_room(&mut self, workspace: &mut Workspace, count: usize) -> bool {
-        match workspace.fresh_room::<MaybeUninit<T>>(count) {
-            Some(region) => {
-                self.view = region;
-                self.own = Vec::new();
-                true
-            }
-            None => false,
-        }
+    /// Lays the table out in the room [`Workspace::reserve_back_room`] asked
+    /// for: `count` values. Returns what they hold, or `None`, leaving the
+    /// table as it was, when the layout has no such room.
+    pub(crate) fn bind_back_room(
+        &mut self,
+        workspace: &mut Workspace,
+        count: usize,
+    ) -> Option<BackRoom> {
+        let (region, zeroed) = workspace.back_room::<MaybeUninit<T>>(count)?;
+        // The same bytes of the same allocation as the last layout, never
+        // written since by anyone else (every region is laid out anew with
+        // every layout, and no two share a byte).
+        let kept = self.own.capacity() == 0
+            && region.generation == self.view.generation
+            && region.ptr == self.view.ptr
+            && region.len == self.view.len;
+        self.view = region;
+        self.own = Vec::new();
+        Some(if zeroed {
+            BackRoom::Zeroed
+        } else if kept {
+            BackRoom::Kept
+        } else {
+            BackRoom::Unwritten
+        })
     }
 }
 

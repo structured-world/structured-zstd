@@ -28,42 +28,42 @@ fn opened_with(leading: usize, trailing: usize) -> Workspace {
     ws
 }
 
-/// Room asked for on fresh pages joins only a layout that lands on fresh pages
-/// without it: a smaller one would grow by it on every frame, and a layout
-/// kept in the allocation it had holds no zeros to hand out. Where it is
-/// given, it is zero bytes.
+/// Back room joins every layout, in the layout's own allocation, so its holder
+/// takes no allocation of its own on any frame. It is given once per layout and
+/// says whether it holds zeros: only a layout allocated anew on fresh pages
+/// does, while a small one on recycled memory or one kept in the allocation it
+/// had holds whatever was there.
 #[test]
-fn fresh_page_room_is_given_only_where_the_layout_is_fresh() {
+fn back_room_joins_every_layout_and_says_whether_it_is_zero() {
     let room = region_bytes::<u64>(16);
-    // Below the fresh-page size: no room, and the layout is not grown by it.
+    // Below the fresh-page size: the room, in the same allocation, not zero.
     let mut ws = Workspace::new();
     ws.begin_layout(0, no_trailing, IngestPlan::Stream);
-    ws.reserve_on_fresh_pages(room);
+    ws.reserve_back_room(room);
     ws.open(4096, usize::MAX);
-    assert_eq!(ws.capacity(), 4096);
-    assert!(ws.fresh_room::<u64>(16).is_none());
-    // A fresh allocation from the fresh-page size up: the room, zeroed. An
-    // application-supplied allocator (no `std`) makes no fresh-page promise,
-    // so there the room is never given.
+    assert_eq!(ws.capacity(), 4096 + room);
+    let (_, zeroed) = ws.back_room::<u64>(16).expect("every layout gives it");
+    assert!(!zeroed);
+    assert!(ws.back_room::<u64>(16).is_none(), "given once per layout");
+    // A fresh allocation from the fresh-page size up: zero bytes. An
+    // application-supplied allocator (no `std`) makes no fresh-page promise.
     let mut ws = Workspace::new();
     ws.begin_layout(0, no_trailing, IngestPlan::Stream);
-    ws.reserve_on_fresh_pages(room);
+    ws.reserve_back_room(room);
     ws.open(FRESH_PAGES_FROM, usize::MAX);
-    if SYSTEM_ALLOCATOR {
-        assert_eq!(ws.capacity(), FRESH_PAGES_FROM + room);
-        let given = ws
-            .fresh_room::<u64>(16)
-            .expect("a fresh layout gives the room");
+    assert_eq!(ws.capacity(), FRESH_PAGES_FROM + room);
+    let (given, zeroed) = ws.back_room::<u64>(16).expect("every layout gives it");
+    assert_eq!(zeroed, SYSTEM_ALLOCATOR);
+    if zeroed {
         assert!(given.as_slice().iter().all(|&value| value == 0));
-    } else {
-        assert_eq!(ws.capacity(), FRESH_PAGES_FROM);
-        assert!(ws.fresh_room::<u64>(16).is_none());
     }
-    // The same layout again stays in that allocation: no zeros to give.
+    // The same layout again stays in that allocation: the room, not zero.
     ws.begin_layout(0, no_trailing, IngestPlan::Stream);
-    ws.reserve_on_fresh_pages(room);
+    ws.reserve_back_room(room);
     ws.open(FRESH_PAGES_FROM, usize::MAX);
-    assert!(ws.fresh_room::<u64>(16).is_none());
+    let (again, zeroed) = ws.back_room::<u64>(16).expect("every layout gives it");
+    assert!(!zeroed);
+    assert_eq!(again.as_ptr(), given.as_ptr(), "the same bytes as before");
 }
 
 // Every region begins on the workspace alignment, from either end.
