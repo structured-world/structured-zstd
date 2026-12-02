@@ -365,7 +365,7 @@ impl CompressionContext<MatchGeneratorDriver> {
     /// at `compression_level`.
     pub fn new(compression_level: CompressionLevel) -> Self {
         Self::new_with_matcher(
-            MatchGeneratorDriver::new(MAX_BLOCK_SIZE as usize, 1),
+            MatchGeneratorDriver::for_level(MAX_BLOCK_SIZE as usize, 1, compression_level),
             compression_level,
         )
     }

@@ -759,6 +759,43 @@ impl MatchGeneratorDriver {
     /// out of line it is returned through a temporary and copied in.
     #[inline(always)]
     pub(crate) fn new(slice_size: usize, max_slices_in_window: usize) -> Self {
+        Self::with_backend(slice_size, max_slices_in_window, None)
+    }
+
+    /// [`Self::new`] for a compressor that will run `level`: the matcher starts
+    /// as the backend the level resolves to with no source size, so the first
+    /// reset finds it in place instead of dropping a Fast matcher to build it,
+    /// which a compressor built for one frame paid on that frame. A source size
+    /// or dictionary that moves the level to another backend switches it there
+    /// as before.
+    #[inline(always)]
+    pub(crate) fn for_level(
+        slice_size: usize,
+        max_slices_in_window: usize,
+        level: CompressionLevel,
+    ) -> Self {
+        let params = crate::encoding::levels::config::resolve_level_params(level, None);
+        Self::with_backend(slice_size, max_slices_in_window, Some(&params))
+    }
+
+    /// [`Self::new`] with the matcher starting as the backend `params` resolve
+    /// to (Fast for `None`), holding no tables until the first reset lays them
+    /// out.
+    #[inline(always)]
+    fn with_backend(
+        slice_size: usize,
+        max_slices_in_window: usize,
+        params: Option<&LevelParams>,
+    ) -> Self {
+        let backend = params.map_or(super::strategy::BackendTag::Simple, LevelParams::backend);
+        let (strategy_tag, search, parse) = params.map_or(
+            (
+                super::strategy::StrategyTag::Fast,
+                super::strategy::SearchMethod::Fast,
+                super::strategy::ParseMode::Greedy,
+            ),
+            |params| (params.strategy_tag, params.search, params.parse()),
+        );
         // Validate inputs before deriving window_log_init. Three
         // failure modes need explicit guards:
         //
@@ -811,15 +848,28 @@ impl MatchGeneratorDriver {
             // here would be thrown away by the first frame's reset (which
             // clamps the window to the input and reallocs at the resolved
             // size). The deferral lets that first reset allocate exactly once.
-            storage: MatcherStorage::Simple(FastKernelMatcher::with_params_deferred(
-                window_log_init,
-                FAST_LEVEL_1_HASH_LOG,
-                FAST_LEVEL_1_MLS,
-                2, // upstream zstd default step_size (targetLength=0 → step=2)
-            )),
-            strategy_tag: super::strategy::StrategyTag::Fast,
-            search: super::strategy::SearchMethod::Fast,
-            parse: super::strategy::ParseMode::Greedy,
+            storage: match backend {
+                super::strategy::BackendTag::Simple => {
+                    MatcherStorage::Simple(FastKernelMatcher::with_params_deferred(
+                        window_log_init,
+                        FAST_LEVEL_1_HASH_LOG,
+                        FAST_LEVEL_1_MLS,
+                        2, // upstream zstd default step_size (targetLength=0 → step=2)
+                    ))
+                }
+                super::strategy::BackendTag::Dfast => {
+                    MatcherStorage::Dfast(DfastMatchGenerator::new(next_pow2))
+                }
+                super::strategy::BackendTag::Row => {
+                    MatcherStorage::Row(RowMatchGenerator::new(next_pow2))
+                }
+                super::strategy::BackendTag::HashChain => {
+                    MatcherStorage::HashChain(HcMatchGenerator::new(next_pow2))
+                }
+            },
+            strategy_tag,
+            search,
+            parse,
             #[cfg(test)]
             config_override: None,
             param_overrides: None,

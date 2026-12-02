@@ -2087,7 +2087,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// Create a new `FrameCompressor`
     pub fn new(compression_level: CompressionLevel) -> Self {
         Self::with_matcher(
-            || MatchGeneratorDriver::new(1024 * 128, 1),
+            || MatchGeneratorDriver::for_level(1024 * 128, 1, compression_level),
             compression_level,
         )
     }
@@ -2120,7 +2120,7 @@ impl<R: Read, W: Write, D: DictionaryHold> FrameCompressor<R, W, MatchGeneratorD
     /// ```
     pub fn new_with_dictionary_hold(compression_level: CompressionLevel) -> Self {
         Self::with_matcher(
-            || MatchGeneratorDriver::new(1024 * 128, 1),
+            || MatchGeneratorDriver::for_level(1024 * 128, 1, compression_level),
             compression_level,
         )
     }
