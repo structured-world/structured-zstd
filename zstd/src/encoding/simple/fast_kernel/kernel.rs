@@ -1941,6 +1941,7 @@ fn compress_block_fast_dict_borrowed_impl<
     // the loop keeps on the stack) and an add per position. Only an in-range
     // slot's address is read, and it lands inside the input.
     let slot_base = inp_base.wrapping_sub(input_index as usize);
+    let iidx = input_index as usize;
     let dict_slots = dict_table.dict_slots();
 
     // Inner-loop result: literals end (input offset), raw match offset, match
@@ -1963,27 +1964,46 @@ fn compress_block_fast_dict_borrowed_impl<
         // No-match step accelerator (upstream zstd `zstd_fast.c:552-554`),
         // reset once per found match; see the flat kernel for the rationale.
         let mut step = step_size;
-        let mut next_step = ip0 + K_STEP_INCR_DICT;
 
-        // `ip0` is the probed position throughout (upstream's `curr`): a
-        // separate copy of it was a second live value the loop spilled.
+        // The scan runs in slot coordinates, an input offset plus `iidx`: the
+        // value the main table stores is then the position itself and every
+        // read is off `slot_base`, so neither the input's base nor
+        // `input_index` stays live in the loop (upstream's one coordinate,
+        // `base + index`). The bounds move over once here; a position goes back
+        // to an input offset only on the paths that found a match.
+        // `rep1_from` is `usize::MAX` when no repeat can reach the input, and
+        // must stay so: the clamp is the meaning, not a mask. Any other value is
+        // an offset plus a floor, far below the type's range.
+        let ilimit_s = ilimit + iidx;
+        let rep1_from_s = rep1_from.saturating_add(iidx);
+        let mut next_step_s = ip0 + K_STEP_INCR_DICT + iidx;
+        let mut s0 = ip0 + iidx;
+        let mut s1 = ip1 + iidx;
+
         let found: Option<DictMatch> = loop {
-            // SAFETY: ip1 <= ilimit ⇒ ≥ 8 readable bytes at ip1.
-            let hash1 = unsafe { hash_ptr_raw::<MLS>(inp_base.add(ip1), main_hlog) };
-            let cur_abs = dict_end + ip0;
-            // Insert current position into the MAIN table.
-            unsafe { *main_tbl.get_unchecked_mut(hash0 as usize) = ip0 as u32 + input_index };
+            // SAFETY: s1 <= ilimit_s ⇒ ≥ 8 readable bytes at the slot's input
+            // offset.
+            let hash1 = unsafe { hash_ptr_raw::<MLS>(slot_base.wrapping_add(s1), main_hlog) };
+            // Insert current position into the MAIN table: its slot is the
+            // position (`ip0 + input_index`, wrapping as the `u32` sum did).
+            unsafe { *main_tbl.get_unchecked_mut(hash0 as usize) = s0 as u32 };
 
             // Repcode probe for a match starting at ip0 + 1. One compare settles
             // what upstream settles with its checked offsets (zstd_fast.c:535-538):
             // past `rep1_from` the candidate is in the input and in the window.
-            let rep_off = ip0 + 1;
-            if rep_off >= rep1_from {
-                let cand_off = rep_off - offset_1 as usize;
-                // SAFETY: `ip0 < ip1 <= ilimit` leaves 8 readable bytes at
-                // `rep_off`, and `cand_off < rep_off`. `cpl` is bounded by
-                // `block_end - (rep_off + 4)` on the leading side.
-                if unsafe { read32(inp_base.add(rep_off)) == read32(inp_base.add(cand_off)) } {
+            let rep_s = s0 + 1;
+            if rep_s >= rep1_from_s {
+                let cand_s = rep_s - offset_1 as usize;
+                // SAFETY: `s0 < s1 <= ilimit_s` leaves 8 readable bytes at
+                // `rep_s`, and `cand_s < rep_s` lies in the input past the floor.
+                if unsafe {
+                    read32(slot_base.wrapping_add(rep_s)) == read32(slot_base.wrapping_add(cand_s))
+                } {
+                    let ip0 = s0 - iidx;
+                    let rep_off = ip0 + 1;
+                    let cand_off = rep_off - offset_1 as usize;
+                    // SAFETY: `cpl` is bounded by `block_end - (rep_off + 4)`
+                    // on the leading side.
                     let m_len = 4 + unsafe {
                         cpl(
                             inp_base.add(rep_off + 4),
@@ -1998,7 +2018,9 @@ fn compress_block_fast_dict_borrowed_impl<
                         curr: ip0,
                     });
                 }
-            } else if offset_1 > 0 && cur_abs + 1 >= offset_1 as usize + window_low {
+            } else if offset_1 > 0 && dict_end + (s0 - iidx) + 1 >= offset_1 as usize + window_low {
+                let ip0 = s0 - iidx;
+                let cur_abs = dict_end + ip0;
                 // The candidate sits in the dict (offsets primed from the
                 // dictionary's repToConfirm); `borrowed_candidate_len` routes it.
                 let rep_abs = cur_abs + 1 - offset_1 as usize;
@@ -2034,6 +2056,7 @@ fn compress_block_fast_dict_borrowed_impl<
             {
                 let dpos = dict_idx as usize;
                 if dict_idx >= 1 && dpos < dict_end && dpos >= window_low {
+                    let ip0 = s0 - iidx;
                     // Four bytes decide it before anything counts, the way
                     // upstream does (`MEM_read32(dictMatch) == MEM_read32(ip0)`,
                     // zstd_fast.c:578). A tag hit is only a candidate, and on
@@ -2140,7 +2163,7 @@ fn compress_block_fast_dict_borrowed_impl<
                 };
                 // The bytes first and the floor after them, fenced apart for the
                 // reason `match_found` gives.
-                if unsafe { read32(inp_base.add(ip0)) != read32(mval_addr) } {
+                if unsafe { read32(slot_base.wrapping_add(s0)) != read32(mval_addr) } {
                     false
                 } else {
                     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
@@ -2149,11 +2172,12 @@ fn compress_block_fast_dict_borrowed_impl<
             } else {
                 main_idx >= prefix_start_index
                     && unsafe {
-                        read32(inp_base.add(ip0))
+                        read32(slot_base.wrapping_add(s0))
                             == read32(slot_base.wrapping_add(main_idx as usize))
                     }
             };
             if main_valid {
+                let ip0 = s0 - iidx;
                 let mut match_ip = ip0;
                 let mut match_pos = (main_idx - input_index) as usize;
                 let mut m_len = 4 + unsafe {
@@ -2185,19 +2209,21 @@ fn compress_block_fast_dict_borrowed_impl<
             }
 
             // Prepare next iteration.
-            dict_idx = unsafe { dict_lookup::<MLS>(dict_slots, inp_base.add(ip1), dict_hash_log) };
+            dict_idx = unsafe {
+                dict_lookup::<MLS>(dict_slots, slot_base.wrapping_add(s1), dict_hash_log)
+            };
             main_idx = unsafe { *main_tbl.get_unchecked(hash1 as usize) };
             // Taken once every `K_STEP_INCR_DICT` bytes scanned, so a branch
             // as upstream's, not the compare-and-select it compiled to, which
             // ran on every position and chained `step` and `next_step` into it.
-            if ip1 >= next_step {
+            if s1 >= next_step_s {
                 cold();
                 step += 1;
-                next_step += K_STEP_INCR_DICT;
+                next_step_s += K_STEP_INCR_DICT;
             }
-            ip0 = ip1;
-            ip1 += step;
-            if ip1 > ilimit {
+            s0 = s1;
+            s1 += step;
+            if s1 > ilimit_s {
                 break None;
             }
             hash0 = hash1;
