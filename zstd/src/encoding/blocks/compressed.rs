@@ -2234,42 +2234,59 @@ fn fill_and_count<const OFFSETS_CODED: bool>(
     // optimiser would not keep the array in registers across that. A local copy
     // written back once is the same three words, moved once.
     let mut hist = *offset_hist;
-    // Every other sequence counts into a second set of histograms, summed in
-    // at the end. A common code repeats from one sequence to the next, and
-    // with one set each increment of its slot waited on the store of the one
-    // before; two sets halve that chain, as upstream's
-    // `HIST_count_parallel_wksp` spreads its counts over four tables.
-    let mut odd: [SequenceHistogram; 3] = [[0; SEQUENCE_CODE_SLOTS]; 3];
-    let (pairs, remainder) = raw_sequences.as_chunks_mut::<2>();
-    for pair in pairs.iter_mut() {
-        let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(&mut pair[0], &mut hist);
-        // SAFETY: the codes are inside the histograms; see `code_sequence`.
-        unsafe {
-            *ll_counts.get_unchecked_mut(ll) += 1;
-            *ml_counts.get_unchecked_mut(ml) += 1;
-            *of_counts.get_unchecked_mut(of) += 1;
+    // A long block counts every other sequence into a second set of
+    // histograms, summed in at the end: a common code repeats from one
+    // sequence to the next, and with one set each increment of its slot waits
+    // on the store of the one before; two sets halve that chain, as upstream's
+    // `HIST_count_parallel_wksp` spreads its counts over four tables. A short
+    // one counts into one set, as upstream does below `HIST_FAST_THRESHOLD`
+    // (hist.c, `HIST_countFast_wksp` takes `HIST_count_simple`): there the
+    // chain is short and clearing and summing the second set costs more than
+    // it saves, on a small frame's every block.
+    const PARALLEL_COUNT_SEQUENCES: usize = 1500;
+    if raw_sequences.len() < PARALLEL_COUNT_SEQUENCES {
+        for seq in raw_sequences.iter_mut() {
+            let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(seq, &mut hist);
+            // SAFETY: the codes are inside the histograms; see `code_sequence`.
+            unsafe {
+                *ll_counts.get_unchecked_mut(ll) += 1;
+                *ml_counts.get_unchecked_mut(ml) += 1;
+                *of_counts.get_unchecked_mut(of) += 1;
+            }
         }
-        let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(&mut pair[1], &mut hist);
-        // SAFETY: as above.
-        unsafe {
-            *odd[0].get_unchecked_mut(ll) += 1;
-            *odd[1].get_unchecked_mut(ml) += 1;
-            *odd[2].get_unchecked_mut(of) += 1;
+    } else {
+        let mut odd: [SequenceHistogram; 3] = [[0; SEQUENCE_CODE_SLOTS]; 3];
+        let (pairs, remainder) = raw_sequences.as_chunks_mut::<2>();
+        for pair in pairs.iter_mut() {
+            let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(&mut pair[0], &mut hist);
+            // SAFETY: as above.
+            unsafe {
+                *ll_counts.get_unchecked_mut(ll) += 1;
+                *ml_counts.get_unchecked_mut(ml) += 1;
+                *of_counts.get_unchecked_mut(of) += 1;
+            }
+            let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(&mut pair[1], &mut hist);
+            // SAFETY: as above.
+            unsafe {
+                *odd[0].get_unchecked_mut(ll) += 1;
+                *odd[1].get_unchecked_mut(ml) += 1;
+                *odd[2].get_unchecked_mut(of) += 1;
+            }
         }
-    }
-    for seq in remainder.iter_mut() {
-        let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(seq, &mut hist);
-        // SAFETY: as above.
-        unsafe {
-            *ll_counts.get_unchecked_mut(ll) += 1;
-            *ml_counts.get_unchecked_mut(ml) += 1;
-            *of_counts.get_unchecked_mut(of) += 1;
+        for seq in remainder.iter_mut() {
+            let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(seq, &mut hist);
+            // SAFETY: as above.
+            unsafe {
+                *ll_counts.get_unchecked_mut(ll) += 1;
+                *ml_counts.get_unchecked_mut(ml) += 1;
+                *of_counts.get_unchecked_mut(of) += 1;
+            }
         }
-    }
-    for slot in 0..SEQUENCE_CODE_SLOTS {
-        ll_counts[slot] += odd[0][slot];
-        ml_counts[slot] += odd[1][slot];
-        of_counts[slot] += odd[2][slot];
+        for slot in 0..SEQUENCE_CODE_SLOTS {
+            ll_counts[slot] += odd[0][slot];
+            ml_counts[slot] += odd[1][slot];
+            of_counts[slot] += odd[2][slot];
+        }
     }
     if !OFFSETS_CODED {
         *offset_hist = hist;

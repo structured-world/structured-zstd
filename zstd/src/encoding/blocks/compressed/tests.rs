@@ -2081,6 +2081,58 @@ fn sequence_codes_ride_in_their_lengths_without_touching_them() {
     assert_eq!(one.of_code(), 0);
 }
 
+/// The sequence-code histograms are exact on both sides of the length where
+/// counting switches from one set of tables to two: each count and each
+/// stream's highest code agree with a plain count of the codes written. A
+/// slip in either path (a sequence counted twice, one dropped, the second set
+/// not summed in) shows as a count off by one somewhere.
+#[test]
+fn sequence_code_counts_are_exact_in_either_counting_path() {
+    use super::{SequenceCodeCounts, fill_and_count};
+    // Lengths and offsets that spread the codes over each alphabet, with runs
+    // of the same code back to back, which is what the second set exists for.
+    let make = |len: usize| -> Vec<RawSequence> {
+        (0..len as u32)
+            .map(|i| RawSequence {
+                ll: i.wrapping_mul(7919) % 70_000 / (1 + i % 5),
+                ml: 3 + i.wrapping_mul(104_729) % 65_000 / (1 + i % 7),
+                off_base: 1 + i.wrapping_mul(15_485_863) % 1_000_000 / (1 + i % 3),
+            })
+            .collect()
+    };
+    for len in [0, 1, 17, 1_499, 1_500, 1_501, 3_001] {
+        let mut sequences = make(len);
+        let mut ll: SequenceHistogram = [0; SEQUENCE_CODE_SLOTS];
+        let mut ml: SequenceHistogram = [0; SEQUENCE_CODE_SLOTS];
+        let mut of: SequenceHistogram = [0; SEQUENCE_CODE_SLOTS];
+        let mut hist = [1, 4, 8];
+        let maxima = fill_and_count::<false>(
+            &mut sequences,
+            &mut hist,
+            SequenceCodeCounts {
+                ll: &mut ll,
+                ml: &mut ml,
+                of: &mut of,
+            },
+        );
+        let mut want = [[0usize; SEQUENCE_CODE_SLOTS]; 3];
+        let mut want_max = (0usize, 0usize, 0usize);
+        for seq in &sequences {
+            let (l, m, o) = (
+                seq.ll_code() as usize,
+                seq.ml_code() as usize,
+                seq.of_code() as usize,
+            );
+            want[0][l] += 1;
+            want[1][m] += 1;
+            want[2][o] += 1;
+            want_max = (want_max.0.max(l), want_max.1.max(m), want_max.2.max(o));
+        }
+        assert_eq!([ll, ml, of], want, "{len} sequences");
+        assert_eq!(maxima, want_max, "{len} sequences");
+    }
+}
+
 /// A dictionary's offset table is valid for the frame's first block only: the
 /// offsets later blocks reach can outgrow the codes it was checked for
 /// (zstd_compress.c:4444). Its literal- and match-length tables stay valid.
