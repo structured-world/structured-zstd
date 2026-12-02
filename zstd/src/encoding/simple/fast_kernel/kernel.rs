@@ -136,6 +136,14 @@ const HASH_READ_SIZE: usize = 8;
 /// lands in (only adds the collision-reject), keeping the every-position
 /// last-wins fill's nearest-occurrence guarantee intact.
 pub(crate) const DICT_TAG_BITS: u32 = 8;
+
+/// Marks the path that calls it as rarely taken, so the branch into it stays
+/// a branch rather than a select computed on every pass (`core::hint::
+/// cold_path`, which the supported toolchains do not all have yet). Inlined
+/// to nothing.
+#[cold]
+#[inline(always)]
+fn cold() {}
 pub(crate) const DICT_TAG_MASK: u32 = (1 << DICT_TAG_BITS) - 1;
 
 /// Tagged dictionary-table lookup (upstream zstd
@@ -2179,7 +2187,11 @@ fn compress_block_fast_dict_borrowed_impl<
             // Prepare next iteration.
             dict_idx = unsafe { dict_lookup::<MLS>(dict_slots, inp_base.add(ip1), dict_hash_log) };
             main_idx = unsafe { *main_tbl.get_unchecked(hash1 as usize) };
+            // Taken once every `K_STEP_INCR_DICT` bytes scanned, so a branch
+            // as upstream's, not the compare-and-select it compiled to, which
+            // ran on every position and chained `step` and `next_step` into it.
             if ip1 >= next_step {
+                cold();
                 step += 1;
                 next_step += K_STEP_INCR_DICT;
             }
