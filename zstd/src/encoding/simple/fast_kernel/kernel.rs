@@ -1927,6 +1927,12 @@ fn compress_block_fast_dict_borrowed_impl<
     let (main_tbl, main_hlog, main_bias) = main_table.hot_state_biased();
     let prefix_start_index = prefix_start_index + main_bias;
     let input_index = dict_end as u32 + main_bias;
+    // The address a main slot names: the input's base moved back by
+    // `input_index`, so a candidate is one add off a slot, as upstream's
+    // `base + matchIndex`, rather than a subtraction of `input_index` (a value
+    // the loop keeps on the stack) and an add per position. Only an in-range
+    // slot's address is read, and it lands inside the input.
+    let slot_base = inp_base.wrapping_sub(input_index as usize);
     let dict_slots = dict_table.dict_slots();
 
     // Inner-loop result: literals end (input offset), raw match offset, match
@@ -2120,7 +2126,7 @@ fn compress_block_fast_dict_borrowed_impl<
                 // valid input offset with ≥ 4 readable bytes; otherwise
                 // `CMOV_DUMMY` (4 bytes) is read instead.
                 let mval_addr = if in_range {
-                    unsafe { inp_base.add((main_idx - input_index) as usize) }
+                    slot_base.wrapping_add(main_idx as usize)
                 } else {
                     CMOV_DUMMY.as_ptr()
                 };
@@ -2136,7 +2142,7 @@ fn compress_block_fast_dict_borrowed_impl<
                 main_idx >= prefix_start_index
                     && unsafe {
                         read32(inp_base.add(ip0))
-                            == read32(inp_base.add((main_idx - input_index) as usize))
+                            == read32(slot_base.wrapping_add(main_idx as usize))
                     }
             };
             if main_valid {
