@@ -160,10 +160,13 @@ pub(crate) unsafe fn count_forward(ip: *const u8, match_ptr: *const u8, iend: *c
 /// `cand < dict.len()` is required (a dict-prefix candidate); the kernel only
 /// calls this for `cand_abs < dict_end`.
 ///
-/// `#[inline]` so the shared 2-segment primitive folds into each backend's
-/// borrowed dual-base dict kernel (Fast/Dfast/Row) rather than paying an
-/// out-of-line call on the dict-match path.
-#[inline]
+/// Always inlined into each backend's borrowed dual-base dict kernel
+/// (Fast/Dfast/Row), as upstream inlines `ZSTD_count_2segments`: left to the
+/// compiler, the dfast kernel called an outlined clone with seven arguments,
+/// one on the stack, and saved its live values around every call. Inlined, a
+/// level-3 dictionary encode retires about 1% fewer instructions, and the Fast
+/// kernel's clock does not move.
+#[inline(always)]
 pub(crate) fn count_forward_dict_2segment(
     dict: &[u8],
     cand: usize,
