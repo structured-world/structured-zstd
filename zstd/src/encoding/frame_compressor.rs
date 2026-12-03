@@ -746,6 +746,17 @@ impl<T> Clone for DictTable<T> {
 
 impl<T> Copy for DictTable<T> {}
 
+// SAFETY: a `DictTable` is a shared borrow (`&T`) whose lifetime the compressor
+// keeps by hand, so it crosses threads exactly as `&T` does. The table is never
+// written after the dictionary is built, and the dictionary owning it is held
+// by the same compressor (a clone of its shared handle, or a borrow outliving
+// the compressor) for as long as a slot can lend it: moving or sharing the
+// compressor moves or shares that owner with it. Where the shared handle is an
+// `Rc`, the holder is neither `Send` nor `Sync`, so the compressor is not either.
+unsafe impl<T: Sync> Send for DictTable<T> {}
+// SAFETY: as for `Send` above.
+unsafe impl<T: Sync> Sync for DictTable<T> {}
+
 impl<T> DictTable<T> {
     /// # Safety
     /// `table` stays live and unmoved for as long as this handle, or a copy

@@ -2157,3 +2157,16 @@ fn a_dictionary_offset_table_is_valid_for_the_first_block_only() {
             .is_some_and(|previous| previous.covered_through().is_none())
     );
 }
+
+/// A compressor whose matcher can cross threads can cross them too: lending a
+/// dictionary's tables by address must not take `Send` or `Sync` away from
+/// `FrameCompressor` or `CompressionContext`. Compiling is the assertion.
+#[test]
+fn a_compressor_with_a_thread_safe_matcher_stays_send_and_sync() {
+    fn send_and_sync<T: Send + Sync>() {}
+    send_and_sync::<super::EntropyOnlyMatcher>();
+    send_and_sync::<
+        crate::encoding::FrameCompressor<&'static [u8], Vec<u8>, super::EntropyOnlyMatcher>,
+    >();
+    send_and_sync::<crate::encoding::CompressionContext<super::EntropyOnlyMatcher>>();
+}
