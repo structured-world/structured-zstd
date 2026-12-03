@@ -6197,3 +6197,43 @@ fn a_parameter_preview_does_not_take_the_answer_the_dictionary_keeps() {
         "the next compressor reads the dictionary's answer instead of keeping one"
     );
 }
+
+/// A parameter preview under a size hint asks what a frame of that size asks,
+/// so it reads the answer already kept: the dictionary's for the compressor
+/// that published it, the compressor's own when the dictionary keeps another
+/// size's. It keeps nothing new and the next frame stays the same.
+#[test]
+fn a_parameter_preview_reads_the_answer_already_kept() {
+    use crate::encoding::CompressionParameters;
+    let dict_raw = include_bytes!("../../../dict_tests/dictionary");
+    let prepared = super::EncoderDictionary::from_bytes(dict_raw).expect("dict bytes should parse");
+    let line = b"tenant=demo table=orders op=put key=1 value=aaaaabbbbbcccccdddddeeeee\n";
+    let short = line.repeat(20);
+    let long = line.repeat(50);
+    let level = super::CompressionLevel::Level(3);
+    let params = CompressionParameters::builder(level)
+        .build()
+        .expect("valid parameters");
+
+    // Publishes the answer for `short` to the dictionary.
+    let mut publisher: FrameCompressor<&'static [u8], Vec<u8>, _, &super::EncoderDictionary> =
+        FrameCompressor::new_with_dictionary_hold(level);
+    publisher.set_encoder_dictionary(&prepared).unwrap();
+    let short_frame = publisher.compress_independent_frame(&short);
+    publisher.set_source_size_hint(short.len() as u64);
+    publisher.set_parameters(&params);
+    assert_eq!(publisher.dict_params.heap_size(), 0);
+    assert_eq!(publisher.compress_independent_frame(&short), short_frame);
+
+    // The dictionary keeps `short`'s answer, so `long`'s stays in this memo.
+    let mut other: FrameCompressor<&'static [u8], Vec<u8>, _, &super::EncoderDictionary> =
+        FrameCompressor::new_with_dictionary_hold(level);
+    other.set_encoder_dictionary(&prepared).unwrap();
+    let long_frame = other.compress_independent_frame(&long);
+    let kept = other.dict_params.heap_size();
+    assert_ne!(kept, 0, "another size's answer is kept by the compressor");
+    other.set_source_size_hint(long.len() as u64);
+    other.set_parameters(&params);
+    assert_eq!(other.dict_params.heap_size(), kept);
+    assert_eq!(other.compress_independent_frame(&long), long_frame);
+}

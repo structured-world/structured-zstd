@@ -2976,7 +2976,7 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         with_dictionary: bool,
     ) -> crate::encoding::levels::config::FrameParams {
         match attached(&self.dictionary).filter(|_| with_dictionary) {
-            Some(dict) if !dict.inner.dict_content.is_empty() => self.dict_params.preview_shared(
+            Some(dict) => self.dict_params.preview_shared(
                 &dict.inner.frame_params,
                 self.compression_level,
                 hint,
