@@ -369,7 +369,7 @@ fn compress_and_collect_sequences_impl(
     // `reset()` call inside `compress()` re-derives the real per-level
     // window/strategy from `level`, so the seed values here only need
     // to keep the matcher usable up to that reset.
-    let driver = MatchGeneratorDriver::new(1024 * 128, 1);
+    let driver = MatchGeneratorDriver::for_level(1024 * 128, 1, level);
     let recorded: Rc<RefCell<Vec<CapturedRawSequence>>> = Rc::new(RefCell::new(Vec::new()));
     let block_tail_lengths: Rc<RefCell<Vec<u32>>> = Rc::new(RefCell::new(Vec::new()));
     let matcher = CapturingMatcher {

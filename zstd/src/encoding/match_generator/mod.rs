@@ -750,24 +750,27 @@ impl MatchGeneratorDriver {
         self.commit_filled(input.len());
     }
 
-    /// `slice_size` sets the chunk a dictionary is primed in.
-    /// `max_slices_in_window` determines the initial window capacity at construction
-    /// time. Effective window sizing is recalculated on every [`reset`](Self::reset)
-    /// from the resolved compression level and optional source-size hint.
-    ///
-    /// Inlined so a compressor built around it writes the driver in place:
-    /// out of line it is returned through a temporary and copied in.
-    #[inline(always)]
+    /// A driver starting as a Fast matcher, whatever level it will run: the
+    /// starting state the tests that drive a matcher by hand are written for.
+    #[cfg(test)]
     pub(crate) fn new(slice_size: usize, max_slices_in_window: usize) -> Self {
         Self::with_backend(slice_size, max_slices_in_window, None)
     }
 
-    /// [`Self::new`] for a compressor that will run `level`: the matcher starts
-    /// as the backend the level resolves to with no source size, so the first
-    /// reset finds it in place instead of dropping a Fast matcher to build it,
-    /// which a compressor built for one frame paid on that frame. A source size
-    /// or dictionary that moves the level to another backend switches it there
-    /// as before.
+    /// A driver for a compressor that will run `level`. `slice_size` sets the
+    /// chunk a dictionary is primed in; `max_slices_in_window` determines the
+    /// initial window capacity at construction time. Effective window sizing is
+    /// recalculated on every [`reset`](Self::reset) from the resolved
+    /// compression level and optional source-size hint.
+    ///
+    /// The matcher starts as the backend the level resolves to with no source
+    /// size, so the first reset finds it in place instead of dropping a Fast
+    /// matcher to build it, which a compressor built for one frame paid on that
+    /// frame. A source size or dictionary that moves the level to another
+    /// backend switches it there as before.
+    ///
+    /// Inlined so a compressor built around it writes the driver in place:
+    /// out of line it is returned through a temporary and copied in.
     #[inline(always)]
     pub(crate) fn for_level(
         slice_size: usize,
@@ -778,9 +781,9 @@ impl MatchGeneratorDriver {
         Self::with_backend(slice_size, max_slices_in_window, Some(&params))
     }
 
-    /// [`Self::new`] with the matcher starting as the backend `params` resolve
-    /// to (Fast for `None`), holding no tables until the first reset lays them
-    /// out.
+    /// [`Self::for_level`] with the matcher starting as the backend `params`
+    /// resolve to (Fast for `None`), holding no tables until the first reset
+    /// lays them out.
     #[inline(always)]
     fn with_backend(
         slice_size: usize,
@@ -2836,7 +2839,11 @@ pub(crate) fn collect_level22_sequences(data: &[u8]) -> Vec<(usize, usize, usize
 
 #[cfg(feature = "bench-internals")]
 fn collect_level22_sequences_with_delimiters(data: &[u8]) -> Vec<(usize, usize, usize)> {
-    let mut driver = MatchGeneratorDriver::new(super::cost_model::HC_BLOCKSIZE_MAX, 1);
+    let mut driver = MatchGeneratorDriver::for_level(
+        super::cost_model::HC_BLOCKSIZE_MAX,
+        1,
+        CompressionLevel::Level(22),
+    );
     driver.set_source_size_hint(data.len() as u64);
     driver.reset(CompressionLevel::Level(22));
 
