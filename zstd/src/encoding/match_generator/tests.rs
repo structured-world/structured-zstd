@@ -6261,6 +6261,43 @@ fn a_primed_tree_dictionary_restores_into_the_frames_parser_state() {
     }
 }
 
+/// The primed snapshot is counted while it is kept, and so are its buffers
+/// once a dictionary change sets them aside for the next dictionary's capture
+/// (dfast and row only): both are heap room the driver holds.
+#[test]
+fn a_set_aside_snapshot_stays_in_the_heap_count() {
+    let dict: Vec<u8> = (0..8 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    for level in [3, 7] {
+        let level = CompressionLevel::Level(level);
+        let mut driver = MatchGeneratorDriver::new(8, 1);
+        driver.set_source_size_hint(64 * 1024);
+        driver.reset(level);
+        driver.prime_with_dictionary(&dict, [1, 4, 8]);
+        driver.capture_primed_dictionary(level);
+        let snapshot = match driver.primed.as_deref() {
+            Some((storage @ (MatcherStorage::Dfast(_) | MatcherStorage::Row(_)), ..)) => {
+                storage.heap_size()
+            }
+            _ => panic!("{level:?}: a dfast or row snapshot was captured"),
+        };
+        assert!(snapshot > 0, "{level:?}");
+        let with_primed = driver.heap_size();
+        assert!(with_primed >= snapshot, "{level:?}");
+
+        driver.invalidate_primed_dictionary_impl();
+        assert!(driver.primed.is_none(), "{level:?}");
+        let spare = driver
+            .primed_spare
+            .as_deref()
+            .expect("dfast and row buffers are set aside")
+            .heap_size();
+        assert_eq!(spare, snapshot, "{level:?}");
+        assert!(driver.heap_size() >= spare, "{level:?}");
+    }
+}
+
 /// A tree level that attached its dictionary keeps it in a tree of its own,
 /// so its live tables hold nothing of the dictionary: the snapshot takes the
 /// dictionary's state without them, the live tables stay where they are, and

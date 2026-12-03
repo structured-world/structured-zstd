@@ -1632,16 +1632,22 @@ pub(crate) fn resolve_frame_params(
             dict.sizes(),
             overrides,
         ),
-        _ => {
-            let params = crate::encoding::levels::config::resolve_level_params(level, hint);
-            crate::encoding::levels::config::FrameParams {
-                params,
-                row_plan: None,
-                dict_use: None,
-                split_strategy: params.strategy_tag,
-                dict_tables: None,
-            }
-        }
+        _ => plain_frame_params(level, hint),
+    }
+}
+
+/// The level params of a frame without a dictionary, by source size.
+fn plain_frame_params(
+    level: CompressionLevel,
+    hint: Option<u64>,
+) -> crate::encoding::levels::config::FrameParams {
+    let params = crate::encoding::levels::config::resolve_level_params(level, hint);
+    crate::encoding::levels::config::FrameParams {
+        params,
+        row_plan: None,
+        dict_use: None,
+        split_strategy: params.strategy_tag,
+        dict_tables: None,
     }
 }
 
@@ -2265,7 +2271,7 @@ impl<R: Read, W: Write, D: DictionaryHold> FrameCompressor<R, W, MatchGeneratorD
         // ignores an attached dictionary and has no CDict tier to resolve.
         let with_dictionary = !matches!(self.compression_level, CompressionLevel::Uncompressed)
             && self.state.matcher.supports_dictionary_priming();
-        let params = self.resolve_frame_params(self.source_size_hint, with_dictionary);
+        let params = self.preview_frame_params(self.source_size_hint, with_dictionary);
         self.sync_effective_strategy(&params);
         self.state.huf_optimal_search =
             huf_search_enabled(self.state.strategy_tag, self.source_size_hint);
@@ -2961,6 +2967,26 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         )
     }
 
+    /// [`Self::resolve_frame_params`] ahead of the frame, keeping nothing: the
+    /// frame resolves again with the size it is given, and that answer is the
+    /// one the dictionary keeps for the compressors after this one.
+    fn preview_frame_params(
+        &self,
+        hint: Option<u64>,
+        with_dictionary: bool,
+    ) -> crate::encoding::levels::config::FrameParams {
+        match attached(&self.dictionary).filter(|_| with_dictionary) {
+            Some(dict) if !dict.inner.dict_content.is_empty() => self.dict_params.preview_shared(
+                &dict.inner.frame_params,
+                self.compression_level,
+                hint,
+                dict.sizes(),
+                &self.tuning.overrides,
+            ),
+            _ => plain_frame_params(self.compression_level, hint),
+        }
+    }
+
     /// Record the strategy the matcher actually runs for the next frame (a
     /// public-parameter override, else the size- and dictionary-adaptive
     /// resolution in `params`) and its pre-split tier: the literal gates and
@@ -3188,25 +3214,17 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         // compressor's memo) and copied from there once to the matcher and once
         // here, never through a returned temporary.
         let dict_frame = if use_dictionary_state && let Some(dict) = attached(&self.dictionary) {
-            let resolved;
-            let frame = if dict.inner.dict_content.is_empty() {
-                resolved = resolve_frame_params(
-                    &mut self.dict_params,
-                    self.compression_level,
-                    initial_size_hint,
-                    None,
-                    &self.tuning.overrides,
-                );
-                &resolved
-            } else {
-                self.dict_params.resolve_shared(
-                    &dict.inner.frame_params,
-                    self.compression_level,
-                    initial_size_hint,
-                    dict.sizes(),
-                    &self.tuning.overrides,
-                )
-            };
+            // An attached dictionary has content: attaching keeps only one that
+            // compresses (`is_used_for_compression`), and a parsed one carries
+            // at least the bytes its repeat offsets reach.
+            debug_assert!(!dict.inner.dict_content.is_empty());
+            let frame = self.dict_params.resolve_shared(
+                &dict.inner.frame_params,
+                self.compression_level,
+                initial_size_hint,
+                dict.sizes(),
+                &self.tuning.overrides,
+            );
             self.state.matcher.set_dictionary_size_hint(dict.sizes());
             if let Some(driver) = self.state.matcher.builtin_driver() {
                 driver.set_dict_frame_params(frame);

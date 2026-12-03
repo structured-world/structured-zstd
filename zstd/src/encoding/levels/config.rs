@@ -1272,6 +1272,39 @@ impl DictParamsMemo {
         self.keep(key, answer);
         &self.0.as_ref().expect("an answer was kept for this key").1
     }
+
+    /// The answer [`Self::resolve_shared`] would give, read from wherever it is
+    /// kept, else resolved and kept nowhere. For a look ahead of the frame
+    /// (`set_parameters` before the size of the frame is known): what it asks
+    /// is not what the frame will ask, so keeping it would leave the dictionary
+    /// an answer no one-shot frame reads, and every fresh compressor would then
+    /// resolve and keep one of its own.
+    pub(crate) fn preview_shared(
+        &self,
+        shared: &SharedDictParams,
+        level: CompressionLevel,
+        source_size: Option<u64>,
+        sizes: crate::encoding::DictionarySizes,
+        overrides: &crate::encoding::parameters::ParamOverrides,
+    ) -> FrameParams {
+        let key = DictParamsKey {
+            level,
+            source_size,
+            sizes,
+            overrides: *overrides,
+        };
+        if let Some(kept) = &self.0
+            && kept.0 == key
+        {
+            return kept.1;
+        }
+        if let Some((kept, answer)) = shared.get()
+            && *kept == key
+        {
+            return *answer;
+        }
+        resolve_level_params_with_dict(level, source_size, sizes, overrides)
+    }
 }
 
 /// The cParams of a frame that loads its dictionary into tables of its own:

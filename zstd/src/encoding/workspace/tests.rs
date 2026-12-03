@@ -818,6 +818,45 @@ fn borrowed_bytes_drain_in_place_and_release_by_copy() {
     assert!(history.is_empty());
 }
 
+// An empty range borrows nothing, so a later chunk still starts the borrow;
+// an exact reservation over borrowed bytes copies them into a room of exactly
+// that size; draining every borrowed byte leaves an empty buffer that borrows
+// nothing.
+#[test]
+fn borrowed_bytes_edge_cases() {
+    let dictionary = b"0123456789".to_vec();
+    let mut history = HistoryBuf::new();
+    // SAFETY: `dictionary` outlives the borrow, which the reservation ends.
+    unsafe {
+        history.extend_borrowed(&dictionary, 3..3);
+        assert!(history.is_empty());
+        history.extend_borrowed(&dictionary, 0..dictionary.len());
+    }
+    assert_eq!(
+        history.as_ptr(),
+        dictionary.as_ptr(),
+        "the empty range borrowed nothing"
+    );
+    history.reserve_exact(6);
+    assert_ne!(
+        history.as_ptr(),
+        dictionary.as_ptr(),
+        "the reservation copied in"
+    );
+    assert_eq!(history.capacity(), dictionary.len() + 6);
+    assert_eq!(&history[..], &dictionary[..]);
+
+    let mut drained = HistoryBuf::new();
+    // SAFETY: `dictionary` outlives the borrow, which the drain ends.
+    unsafe { drained.extend_borrowed(&dictionary, 0..dictionary.len()) };
+    drained.drain_front(dictionary.len());
+    assert!(drained.is_empty());
+    drained.push(b'x');
+    assert_ne!(drained.as_ptr(), dictionary.as_ptr());
+    assert_eq!(&drained[..], b"x");
+    assert_eq!(&dictionary[..], b"0123456789");
+}
+
 // A history leaving the workspace copies borrowed bytes into a room of its
 // own: they are borrowed from the context's dictionary, which the matcher does
 // not take along, so they must outlive both the workspace and the dictionary.

@@ -6140,3 +6140,60 @@ fn an_encoder_dictionary_over_the_callers_buffer_compresses_as_a_copy() {
         }
     }
 }
+
+/// A frame resolves an attached dictionary's tier from its content, which
+/// every route keeps non-empty: a parsed dictionary must hold the bytes its
+/// repeat offsets reach, and one handed over with no content is not attached.
+#[test]
+fn no_route_attaches_a_dictionary_without_content() {
+    let dict_raw = include_bytes!("../../../dict_tests/dictionary");
+    let content_len = crate::decoding::Dictionary::decode_dict(dict_raw)
+        .unwrap()
+        .dict_content
+        .len();
+    // The serialized header and tables, with the content that follows them cut.
+    let tables_only = &dict_raw[..dict_raw.len() - content_len];
+    assert!(super::EncoderDictionary::from_bytes(tables_only).is_err());
+
+    let mut without_content = crate::decoding::Dictionary::decode_dict(dict_raw).unwrap();
+    without_content.dict_content = Default::default();
+    let mut compressor: FrameCompressor = FrameCompressor::new(super::CompressionLevel::Level(3));
+    compressor.set_dictionary(without_content).unwrap();
+    assert!(super::attached(&compressor.dictionary).is_none());
+}
+
+/// Setting parameters before the first frame resolves the strategy without a
+/// size hint, but must not leave that answer as the one the dictionary keeps:
+/// a one-shot frame asks with its own size, and every fresh compressor over
+/// the same dictionary would then miss the kept answer and resolve, and keep,
+/// one of its own.
+#[test]
+fn a_parameter_preview_does_not_take_the_answer_the_dictionary_keeps() {
+    use crate::encoding::CompressionParameters;
+    let dict_raw = include_bytes!("../../../dict_tests/dictionary");
+    let prepared = super::EncoderDictionary::from_bytes(dict_raw).expect("dict bytes should parse");
+    let payload =
+        b"tenant=demo table=orders op=put key=1 value=aaaaabbbbbcccccdddddeeeee\n".repeat(50);
+    let level = super::CompressionLevel::Level(3);
+    let params = CompressionParameters::builder(level)
+        .build()
+        .expect("valid parameters");
+    let mut first: FrameCompressor<&'static [u8], Vec<u8>, _, &super::EncoderDictionary> =
+        FrameCompressor::new_with_dictionary_hold(level);
+    first.set_encoder_dictionary(&prepared).unwrap();
+    first.set_parameters(&params);
+    let first_frame = first.compress_independent_frame(&payload);
+
+    let mut next: FrameCompressor<&'static [u8], Vec<u8>, _, &super::EncoderDictionary> =
+        FrameCompressor::new_with_dictionary_hold(level);
+    next.set_encoder_dictionary(&prepared).unwrap();
+    next.set_parameters(&params);
+    let next_frame = next.compress_independent_frame(&payload);
+
+    assert_eq!(next_frame, first_frame);
+    assert_eq!(
+        next.dict_params.heap_size(),
+        0,
+        "the next compressor reads the dictionary's answer instead of keeping one"
+    );
+}

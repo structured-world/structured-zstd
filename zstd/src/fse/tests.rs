@@ -343,3 +343,41 @@ fn fse_header_pricing_matches_built_table_header_bits() {
         }
     }
 }
+
+/// Many rare codes overflow the first normalisation, and what they leave is
+/// spread so thin that the second raises its low-one bound: a code under the
+/// raised bound gets a probability of one, and the frequent codes share the
+/// rest. The table still spends exactly its states, in either count width.
+#[test]
+fn a_code_under_the_raised_low_bound_gets_one_state() {
+    const RARE: usize = 29;
+    // 29 rare codes of one, one of 40 and two of about 465: a total of 1000
+    // over 32 codes, so a 64-state table.
+    let mut wide = [1usize; RARE + 3];
+    wide[RARE] = 40;
+    wide[RARE + 1] = 465;
+    wide[RARE + 2] = 466;
+    let narrow: [u32; RARE + 3] = core::array::from_fn(|symbol| wide[symbol] as u32);
+    let check = |table: &fse_encoder::FSETable| {
+        assert_eq!(table.acc_log(), 6);
+        let probabilities: alloc::vec::Vec<i32> = (0..RARE + 3)
+            .map(|symbol| table.symbol_probability(symbol as u8))
+            .collect();
+        assert_eq!(
+            probabilities
+                .iter()
+                .map(|probability| probability.unsigned_abs() as usize)
+                .sum::<usize>(),
+            64
+        );
+        assert!(probabilities[..RARE].iter().all(|&p| p.abs() == 1));
+        assert_eq!(probabilities[RARE], 1, "40 is under the raised bound");
+        assert_eq!(probabilities[RARE + 1] + probabilities[RARE + 2], 34);
+    };
+    let mut table = fse_encoder::FSETable::blank();
+    fse_encoder::build_table_from_counts_into(&wide, 6, false, &mut table);
+    check(&table);
+    let mut table = fse_encoder::FSETable::blank();
+    fse_encoder::build_table_from_counts_into(&narrow, 6, false, &mut table);
+    check(&table);
+}

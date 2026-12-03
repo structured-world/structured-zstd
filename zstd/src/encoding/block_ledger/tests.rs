@@ -38,6 +38,28 @@ fn ledger_answers_as_a_deque_across_the_spill() {
     }
 }
 
+/// The count and the entries read the same before and after the move to the
+/// heap, and an empty inline ledger has no newest entry to take back.
+#[test]
+fn length_and_entries_agree_inline_and_spilled() {
+    let mut ledger = BlockLedger::default();
+    assert_eq!(ledger.pop_back(), None);
+    assert!(ledger.is_empty());
+    let values: alloc::vec::Vec<usize> = (1..=INLINE + 3).collect();
+    for (held, &value) in values.iter().enumerate() {
+        ledger.push_back(value);
+        assert_eq!(ledger.len(), held + 1);
+        assert_eq!(ledger.to_vec(), values[..=held]);
+    }
+    assert!(
+        ledger.heap_capacity() > 0,
+        "past the inline room it spilled"
+    );
+    assert_eq!(ledger.pop_back(), Some(INLINE + 3));
+    assert_eq!(ledger.len(), INLINE + 2);
+    assert_eq!(ledger.to_vec(), values[..INLINE + 2]);
+}
+
 /// A frame of a dictionary region and a few blocks stays inline: a compressor
 /// built per frame allocates nothing for its ledger.
 #[test]

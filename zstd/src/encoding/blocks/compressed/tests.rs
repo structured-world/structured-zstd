@@ -1975,6 +1975,21 @@ fn choose_table_without_previous_does_not_unwrap_none() {
     assert!(matches!(mode, FseTableMode::Encoded(_)));
 }
 
+/// An encoded table with no state for a counted code cannot price the section
+/// by its transitions, so the section is priced by the counts' entropy plus
+/// the table header, not as free.
+#[test]
+fn an_encoded_table_missing_a_counted_code_is_priced_by_entropy() {
+    use super::{SEQUENCE_CODE_SLOTS, entropy_cost, fse_section_bits_for_mode};
+    let table = build_table_from_symbol_counts(&[1, 1], 5, false);
+    let mut counts = [0u32; SEQUENCE_CODE_SLOTS];
+    counts[0] = 3;
+    counts[2] = 5;
+    let bits = fse_section_bits_for_mode(&FseTableMode::Encoded(&table), &counts, &table);
+    assert_eq!(bits, entropy_cost(&counts, 2, 8) + table.acc_log() as usize);
+    assert!(bits > table.acc_log() as usize);
+}
+
 /// A block stays compressed only when it saves upstream's `minGain`
 /// (`ZSTD_entropyCompressSeqStore`, zstd_compress.c:2967), whose margin depends
 /// on the strategy, and a block under seven bytes is never compressed
@@ -2160,7 +2175,9 @@ fn a_dictionary_offset_table_is_valid_for_the_first_block_only() {
 
 /// A compressor whose matcher can cross threads can cross them too: lending a
 /// dictionary's tables by address must not take `Send` or `Sync` away from
-/// `FrameCompressor` or `CompressionContext`. Compiling is the assertion.
+/// `FrameCompressor` or `CompressionContext`. Compiling is the assertion. Only
+/// where the shared handles are `Arc`: with `Rc` neither type crosses threads.
+#[cfg(target_has_atomic = "ptr")]
 #[test]
 fn a_compressor_with_a_thread_safe_matcher_stays_send_and_sync() {
     fn send_and_sync<T: Send + Sync>() {}
