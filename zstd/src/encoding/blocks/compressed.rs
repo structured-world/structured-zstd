@@ -7,7 +7,9 @@ use crate::{
     blocks::block::BlockType,
     encoding::block_header::BlockHeader,
     encoding::fastpath::EncodeTier,
-    encoding::frame_compressor::{CompressState, FseTables, PreviousFseTable, SharedFseTable},
+    encoding::frame_compressor::{
+        CompressState, FseTables, LastHuffTable, PreviousFseTable, SharedFseTable,
+    },
     encoding::workspace::{FORMAT_MIN_MATCH, RegionVec, Workspace, region_bytes},
     encoding::{Matcher, Sequence},
     fse::fse_encoder::{
@@ -741,7 +743,7 @@ pub(crate) fn compress_block_with_post_split<M: Matcher, K: EncodeTier>(
             of_previous: state.fse_tables.of_previous.clone(),
             offset_hist: state.offset_hist,
         },
-        entry_huff: state.last_huff_table.as_ref(),
+        entry_huff: state.last_huff_table.get(),
         entry_huff_valid: state.huf_repeat_valid,
         built_huff,
         scratch_state: CompressState {
@@ -755,10 +757,8 @@ pub(crate) fn compress_block_with_post_split<M: Matcher, K: EncodeTier>(
             copy_kernel: state.copy_kernel,
             // Probes read the table they repeat from `entry_huff` /
             // `built_huff`; this slot stays empty.
-            last_huff_table: None,
+            last_huff_table: LastHuffTable::Empty,
             huf_repeat_valid: false,
-            huff_is_dictionary_seed: false,
-            huff_table_spare: None,
             // Lent, not created: the estimator builds a table per split
             // candidate, and a fresh scratch here would take its buffers again
             // on every post-split block and drop them at the end of it. Handed
@@ -1171,7 +1171,7 @@ fn encode_block_parts<M: Matcher, K: EncodeTier>(
     } else if literals_vec.len() >= min_lits {
         match compress_literals::<K>(
             literals_vec,
-            state.last_huff_table.as_ref(),
+            state.last_huff_table.get(),
             state.huf_repeat_valid,
             &mut writer,
             strategy,
@@ -1306,6 +1306,7 @@ fn encode_sequences_section<M: Matcher, K: EncodeTier>(
             writer,
             [&ll_mode, &ml_mode, &of_mode],
             [ll_default, ml_default, of_default],
+            [ll_max + 1, ml_max + 1, of_max + 1],
         );
 
         // Consuming the modes ends their borrow of the slots. The decisions go
@@ -1429,7 +1430,7 @@ fn estimate_block_parts_size<M: Matcher>(
 ) -> usize {
     let mut sums = SequencePrefixSums::default();
     sums.rebuild(raw_sequences);
-    let previous = state.last_huff_table.take();
+    let previous = core::mem::take(&mut state.last_huff_table);
     let tables = &mut state.fse_tables;
     let previous_fse = [
         tables.ll_previous.take(),
@@ -1439,7 +1440,7 @@ fn estimate_block_parts_size<M: Matcher>(
     let previous_valid = state.huf_repeat_valid;
     let (bytes, outcome, decisions) = estimate_block_parts_size_with(
         state,
-        previous.as_ref(),
+        previous.get(),
         previous_valid,
         [
             previous_fse[0].as_ref(),
@@ -1455,8 +1456,7 @@ fn estimate_block_parts_size<M: Matcher>(
         HuffOutcome::Keep => previous,
         HuffOutcome::New(table) => {
             state.huf_repeat_valid = false;
-            state.huff_is_dictionary_seed = false;
-            Some(table)
+            LastHuffTable::Built(table)
         }
     };
     let [ll, ml, of] = previous_fse;
@@ -1912,7 +1912,7 @@ fn fse_section_bits_for_mode(
             // New table built from these very counts — `fse_bit_cost` is
             // strictly more accurate than the `entropy_cost` proxy here.
             fse_bit_cost(counts, max_symbol, t).unwrap_or_else(|| {
-                let total: usize = counts[..=max_symbol].iter().sum();
+                let total: usize = counts[..=max_symbol].iter().map(|&c| c as usize).sum();
                 entropy_cost(counts, max_symbol, total)
             }) + t.acc_log() as usize
         }
@@ -2184,8 +2184,10 @@ fn emit_single_sequence_block<M: Matcher, K: EncodeTier>(
 /// under 128 slots between them.
 const SEQUENCE_CODE_SLOTS: usize = 64;
 
-/// Occurrences of each code of one sequence stream.
-type SequenceHistogram = [usize; SEQUENCE_CODE_SLOTS];
+/// Occurrences of each code of one sequence stream. `u32`, as upstream counts
+/// (`unsigned count[]`): a block holds at most 2^17 sequences, and the
+/// narrower slot halves what every block clears, sums and scans.
+type SequenceHistogram = [u32; SEQUENCE_CODE_SLOTS];
 
 /// The three sequence-code histograms, passed as one argument so the pass that
 /// fills them stays under the register-pressure of six.
@@ -2234,42 +2236,59 @@ fn fill_and_count<const OFFSETS_CODED: bool>(
     // optimiser would not keep the array in registers across that. A local copy
     // written back once is the same three words, moved once.
     let mut hist = *offset_hist;
-    // Every other sequence counts into a second set of histograms, summed in
-    // at the end. A common code repeats from one sequence to the next, and
-    // with one set each increment of its slot waited on the store of the one
-    // before; two sets halve that chain, as upstream's
-    // `HIST_count_parallel_wksp` spreads its counts over four tables.
-    let mut odd: [SequenceHistogram; 3] = [[0; SEQUENCE_CODE_SLOTS]; 3];
-    let (pairs, remainder) = raw_sequences.as_chunks_mut::<2>();
-    for pair in pairs.iter_mut() {
-        let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(&mut pair[0], &mut hist);
-        // SAFETY: the codes are inside the histograms; see `code_sequence`.
-        unsafe {
-            *ll_counts.get_unchecked_mut(ll) += 1;
-            *ml_counts.get_unchecked_mut(ml) += 1;
-            *of_counts.get_unchecked_mut(of) += 1;
+    // A long block counts every other sequence into a second set of
+    // histograms, summed in at the end: a common code repeats from one
+    // sequence to the next, and with one set each increment of its slot waits
+    // on the store of the one before; two sets halve that chain, as upstream's
+    // `HIST_count_parallel_wksp` spreads its counts over four tables. A short
+    // one counts into one set, as upstream does below `HIST_FAST_THRESHOLD`
+    // (hist.c, `HIST_countFast_wksp` takes `HIST_count_simple`): there the
+    // chain is short and clearing and summing the second set costs more than
+    // it saves, on a small frame's every block.
+    const PARALLEL_COUNT_SEQUENCES: usize = 1500;
+    if raw_sequences.len() < PARALLEL_COUNT_SEQUENCES {
+        for seq in raw_sequences.iter_mut() {
+            let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(seq, &mut hist);
+            // SAFETY: the codes are inside the histograms; see `code_sequence`.
+            unsafe {
+                *ll_counts.get_unchecked_mut(ll) += 1;
+                *ml_counts.get_unchecked_mut(ml) += 1;
+                *of_counts.get_unchecked_mut(of) += 1;
+            }
         }
-        let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(&mut pair[1], &mut hist);
-        // SAFETY: as above.
-        unsafe {
-            *odd[0].get_unchecked_mut(ll) += 1;
-            *odd[1].get_unchecked_mut(ml) += 1;
-            *odd[2].get_unchecked_mut(of) += 1;
+    } else {
+        let mut odd: [SequenceHistogram; 3] = [[0; SEQUENCE_CODE_SLOTS]; 3];
+        let (pairs, remainder) = raw_sequences.as_chunks_mut::<2>();
+        for pair in pairs.iter_mut() {
+            let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(&mut pair[0], &mut hist);
+            // SAFETY: as above.
+            unsafe {
+                *ll_counts.get_unchecked_mut(ll) += 1;
+                *ml_counts.get_unchecked_mut(ml) += 1;
+                *of_counts.get_unchecked_mut(of) += 1;
+            }
+            let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(&mut pair[1], &mut hist);
+            // SAFETY: as above.
+            unsafe {
+                *odd[0].get_unchecked_mut(ll) += 1;
+                *odd[1].get_unchecked_mut(ml) += 1;
+                *odd[2].get_unchecked_mut(of) += 1;
+            }
         }
-    }
-    for seq in remainder.iter_mut() {
-        let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(seq, &mut hist);
-        // SAFETY: as above.
-        unsafe {
-            *ll_counts.get_unchecked_mut(ll) += 1;
-            *ml_counts.get_unchecked_mut(ml) += 1;
-            *of_counts.get_unchecked_mut(of) += 1;
+        for seq in remainder.iter_mut() {
+            let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(seq, &mut hist);
+            // SAFETY: as above.
+            unsafe {
+                *ll_counts.get_unchecked_mut(ll) += 1;
+                *ml_counts.get_unchecked_mut(ml) += 1;
+                *of_counts.get_unchecked_mut(of) += 1;
+            }
         }
-    }
-    for slot in 0..SEQUENCE_CODE_SLOTS {
-        ll_counts[slot] += odd[0][slot];
-        ml_counts[slot] += odd[1][slot];
-        of_counts[slot] += odd[2][slot];
+        for slot in 0..SEQUENCE_CODE_SLOTS {
+            ll_counts[slot] += odd[0][slot];
+            ml_counts[slot] += odd[1][slot];
+            of_counts[slot] += odd[2][slot];
+        }
     }
     if !OFFSETS_CODED {
         *offset_hist = hist;
@@ -2694,6 +2713,7 @@ fn entropy_cost(counts: &SequenceHistogram, max_symbol: usize, total: usize) -> 
         if count == 0 {
             continue;
         }
+        let count = count as usize;
         let mut norm = 256 * count / total;
         if norm == 0 {
             norm = 1;
@@ -2727,7 +2747,7 @@ fn cross_entropy_cost(
         if norm_256 == 0 || norm_256 >= 256 {
             return None;
         }
-        cost += count * INVERSE_PROBABILITY_LOG_256[norm_256];
+        cost += count as usize * INVERSE_PROBABILITY_LOG_256[norm_256];
     }
     Some(cost >> 8)
 }
@@ -2766,7 +2786,7 @@ fn fse_bit_cost(counts: &SequenceHistogram, max_symbol: usize, table: &FSETable)
         if bit_cost >= bad_cost {
             return None;
         }
-        cost += count * bit_cost;
+        cost += count as usize * bit_cost;
     }
     Some(cost >> 8)
 }
@@ -2882,7 +2902,7 @@ fn choose_table_from_counts<'a>(
             }
             let default_log = default_table.acc_log() as usize;
             let min_for_new_table = ((1usize << default_log) * (10 - rank)) >> 3;
-            let most_frequent = counts[..=max_symbol].iter().copied().max().unwrap_or(0);
+            let most_frequent = counts[..=max_symbol].iter().copied().max().unwrap_or(0) as usize;
             if total < min_for_new_table || most_frequent < (total >> (default_log - 1)) {
                 return FseTableMode::Predefined(default_table);
             }
@@ -3102,9 +3122,9 @@ fn into_last_used_table(mode: FseTableMode<'_>) -> LastUsedTable {
 /// The slot already holding a handle wins: that one is the buffer the block
 /// just built into, and it is the fresher of the two.
 fn park_displaced_handle(displaced: Option<PreviousFseTable>, next: &mut Option<SharedFseTable>) {
+    // A dictionary's table is lent, not owned, so it is no buffer to keep.
     if next.is_none()
-        && let Some(PreviousFseTable::Custom(handle) | PreviousFseTable::Dictionary(handle, _)) =
-            displaced
+        && let Some(PreviousFseTable::Custom(handle)) = displaced
     {
         *next = Some(handle);
     }
@@ -3134,9 +3154,7 @@ fn commit_last_used_table(
             // build fills it rather than a blank being made here for a block
             // that may not need one.
             let outgoing = match previous.take() {
-                Some(PreviousFseTable::Custom(old) | PreviousFseTable::Dictionary(old, _)) => {
-                    Some(old)
-                }
+                Some(PreviousFseTable::Custom(old)) => Some(old),
                 _ => None,
             };
             let built = core::mem::replace(next, outgoing)
@@ -3150,7 +3168,7 @@ fn commit_last_used_table(
 /// `encode_sequences_bmi2`. A macro so each tier's loop is compiled inside its
 /// own function and the bit writer and the FSE lookups inline into it.
 macro_rules! encode_sequences_body {
-    ($sequences:expr, $writer:expr, $modes:expr, $defaults:expr, $copy:expr) => {{
+    ($sequences:expr, $writer:expr, $modes:expr, $defaults:expr, $symbols:expr, $copy:expr) => {{
         let sequences: &[RawSequence] = $sequences;
         let writer: &mut BitWriter<&mut Vec<u8>> = $writer;
         let [ll_mode, ml_mode, of_mode]: [&FseTableMode<'_>; 3] = $modes;
@@ -3209,6 +3227,7 @@ macro_rules! encode_sequences_body {
                 crate::fse::fse_encoder::SequenceStateTables::init(
                     &mut view,
                     [ll_table, ml_table, of_table],
+                    $symbols,
                     $copy,
                 )
             };
@@ -3405,6 +3424,8 @@ fn encode_sequences<K: EncodeTier>(
     // than read off `FseTables`, whose accessors borrow the whole struct while
     // the caller is holding its slots.
     defaults: [&FSETable; 3],
+    // Per stream, one past the highest code any of `sequences` carries.
+    symbols: [usize; 3],
 ) {
     crate::encoding::fastpath::tier_match!(K {
         #[cfg(all(
@@ -3413,9 +3434,9 @@ fn encode_sequences<K: EncodeTier>(
         ))]
         // SAFETY: the tier is only selected after confirming BMI2 (and AVX2).
         crate::encoding::fastpath::FastpathKernel::Avx2Bmi2 => unsafe {
-            encode_sequences_bmi2(sequences, writer, modes, defaults)
+            encode_sequences_bmi2(sequences, writer, modes, defaults, symbols)
         },
-        _ => encode_sequences_scalar(sequences, writer, modes, defaults),
+        _ => encode_sequences_scalar(sequences, writer, modes, defaults, symbols),
     })
 }
 
@@ -3431,12 +3452,14 @@ unsafe fn encode_sequences_bmi2(
     writer: &mut BitWriter<&mut Vec<u8>>,
     modes: [&FseTableMode<'_>; 3],
     defaults: [&FSETable; 3],
+    symbols: [usize; 3],
 ) {
     encode_sequences_body!(
         sequences,
         writer,
         modes,
         defaults,
+        symbols,
         crate::decoding::simd_copy::copy_avx2
     )
 }
@@ -3446,13 +3469,14 @@ fn encode_sequences_scalar(
     writer: &mut BitWriter<&mut Vec<u8>>,
     modes: [&FseTableMode<'_>; 3],
     defaults: [&FSETable; 3],
+    symbols: [usize; 3],
 ) {
     /// The plain copy; the view's lengths need nothing more of it.
     unsafe fn copy_bytes(src: *const u8, dst: *mut u8, len: usize) {
         // SAFETY: as `SequenceStateTables::init` requires of its copy.
         unsafe { core::ptr::copy_nonoverlapping(src, dst, len) }
     }
-    encode_sequences_body!(sequences, writer, modes, defaults, copy_bytes)
+    encode_sequences_body!(sequences, writer, modes, defaults, symbols, copy_bytes)
 }
 
 /// RFC 8878 3.1.1.3.1: a first byte below 128 is the count; 128..=254 leads
@@ -3779,7 +3803,7 @@ fn emit_reuse_literals<K: EncodeTier>(
     let index_before = writer.index();
     let mut encoder = huff0_encoder::HuffmanEncoder::new(last_table, writer);
     if single_stream {
-        encoder.encode(literals, false);
+        encoder.encode::<K>(literals, false);
     } else {
         encoder.encode4x::<K>(literals, false);
     }
@@ -4034,7 +4058,7 @@ fn compress_literals<K: EncodeTier>(
     let index_before = writer.index();
     let mut encoder = huff0_encoder::HuffmanEncoder::new(encoder_table, writer);
     if single_stream {
-        encoder.encode(literals, new_table)
+        encoder.encode::<K>(literals, new_table)
     } else {
         encoder.encode4x::<K>(literals, new_table)
     };

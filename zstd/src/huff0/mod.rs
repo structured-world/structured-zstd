@@ -30,7 +30,7 @@ pub fn round_trip(data: &[u8]) {
         .expect("round_trip must only build Huffman tables with a writeable description");
     let mut encoder = huff0_encoder::HuffmanEncoder::new(&encoder_table, &mut writer);
 
-    encoder.encode(data, true);
+    encoder.encode::<crate::encoding::fastpath::ScalarTier>(data, true);
     let encoded = writer.dump();
     let mut decoder_table = HuffmanTable::new();
     let table_bytes = decoder_table.build_decoder(&encoded).unwrap();

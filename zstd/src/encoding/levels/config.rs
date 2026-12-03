@@ -1166,12 +1166,24 @@ pub(crate) fn resolve_level_params_with_dict(
 /// it again for every frame of the same dictionary: upstream resolves a CDict's
 /// cParams once, when it builds the CDict, and a frame only adjusts them to its
 /// source (`ZSTD_resetCCtx_usingCDict`).
-#[derive(Clone, Copy, Default)]
-pub(crate) struct DictParamsMemo(Option<(DictParamsKey, FrameParams)>);
+///
+/// Held boxed, and boxed only once something is kept: a compressor built for
+/// one frame reads its dictionary's answer in place and never fills it, so
+/// inline it was a few hundred bytes every such compressor zeroed and moved
+/// for nothing. A compressor that keeps an answer allocates once and rewrites
+/// it in place after.
+#[derive(Clone, Default)]
+pub(crate) struct DictParamsMemo(Option<alloc::boxed::Box<(DictParamsKey, FrameParams)>>);
+
+/// The answer a prepared dictionary keeps for every compressor it is attached
+/// to, as upstream's CDict keeps the cParams it was built with: a compressor
+/// built for one frame finds it there instead of resolving it again.
+pub(crate) type SharedDictParams =
+    crate::encoding::dict_attach::PublishOnce<(DictParamsKey, FrameParams)>;
 
 /// Everything [`resolve_level_params_with_dict`] reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct DictParamsKey {
+pub(crate) struct DictParamsKey {
     level: CompressionLevel,
     source_size: Option<u64>,
     sizes: crate::encoding::DictionarySizes,
@@ -1180,28 +1192,85 @@ struct DictParamsKey {
 
 impl DictParamsMemo {
     /// [`resolve_level_params_with_dict`], answered from the last call when it
-    /// asked the same.
+    /// asked the same. The answer is lent where it is kept: a caller copies it
+    /// once, to where it is used, rather than through a returned temporary.
     pub(crate) fn resolve(
         &mut self,
         level: CompressionLevel,
         source_size: Option<u64>,
         sizes: crate::encoding::DictionarySizes,
         overrides: &crate::encoding::parameters::ParamOverrides,
-    ) -> FrameParams {
+    ) -> &FrameParams {
         let key = DictParamsKey {
             level,
             source_size,
             sizes,
             overrides: *overrides,
         };
-        if let Some((last, answer)) = &self.0
-            && *last == key
+        if !self.0.as_ref().is_some_and(|kept| kept.0 == key) {
+            let answer = resolve_level_params_with_dict(level, source_size, sizes, overrides);
+            self.keep(key, answer);
+        }
+        &self.0.as_ref().expect("an answer was kept for this key").1
+    }
+
+    /// Heap bytes the memo holds: the kept answer's room, once it has one.
+    pub(crate) fn heap_size(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, |_| core::mem::size_of::<(DictParamsKey, FrameParams)>())
+    }
+
+    /// Keep `answer` for `key`, in the room an earlier answer left if any.
+    fn keep(&mut self, key: DictParamsKey, answer: FrameParams) {
+        match &mut self.0 {
+            Some(kept) => **kept = (key, answer),
+            None => self.0 = Some(alloc::boxed::Box::new((key, answer))),
+        }
+    }
+
+    /// [`Self::resolve`], also asking the answer the dictionary keeps before
+    /// resolving, and leaving it there for the next compressor when the
+    /// dictionary keeps none yet. Lent from wherever it is kept, as
+    /// [`Self::resolve`] lends it.
+    pub(crate) fn resolve_shared<'a>(
+        &'a mut self,
+        shared: &'a SharedDictParams,
+        level: CompressionLevel,
+        source_size: Option<u64>,
+        sizes: crate::encoding::DictionarySizes,
+        overrides: &crate::encoding::parameters::ParamOverrides,
+    ) -> &'a FrameParams {
+        let key = DictParamsKey {
+            level,
+            source_size,
+            sizes,
+            overrides: *overrides,
+        };
+        if let Some(kept) = &self.0
+            && kept.0 == key
         {
-            return *answer;
+            return &self.0.as_ref().expect("checked above").1;
+        }
+        // The dictionary's answer is read in place, not copied into the memo:
+        // it stays there for this compressor's next frame as for any other, so
+        // a copy would only cost a compressor built per frame its whole size.
+        if let Some((kept, answer)) = shared.get()
+            && *kept == key
+        {
+            return answer;
         }
         let answer = resolve_level_params_with_dict(level, source_size, sizes, overrides);
-        self.0 = Some((key, answer));
-        answer
+        shared.publish_with(|| Some((key, answer)));
+        if let Some((kept, answer)) = shared.get()
+            && *kept == key
+        {
+            return answer;
+        }
+        // Kept here only when the dictionary keeps another answer, which the
+        // next frame of this compressor could not read there.
+        self.keep(key, answer);
+        &self.0.as_ref().expect("an answer was kept for this key").1
     }
 }
 

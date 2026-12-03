@@ -120,9 +120,8 @@ pub struct Workspace {
     /// The open layout made the allocation zeroed, on fresh pages, so its
     /// regions hold zeros until their holders write them.
     zeroed: bool,
-    /// Bytes the context asked to add to the trailing part only when the
-    /// layout lands on fresh pages anyway ([`Self::reserve_on_fresh_pages`]),
-    /// and whether the open layout added them.
+    /// Bytes the context asked to add at the back of the layout
+    /// ([`Self::reserve_back_room`]), and whether the open layout added them.
     fresh_extra: usize,
     fresh_extra_open: bool,
     /// Zero tables [`Self::table_after`] wrote on fresh pages, which their
@@ -258,33 +257,29 @@ impl Workspace {
         self.open = false;
     }
 
-    /// Asks the layout being begun for `bytes` more at the back, taken only
-    /// when it lands on fresh pages without them: there a region left
-    /// unwritten costs nothing, while on a smaller layout the extra bytes alone
-    /// can add a page to every frame. [`Self::fresh_room`] hands them out.
+    /// Asks the layout being begun for `bytes` more at the back, in the same
+    /// allocation as the rest of it rather than one of their own.
+    /// [`Self::back_room`] hands them out.
     ///
     /// # Panics
     ///
     /// Panics when the layout is already open.
-    pub(crate) fn reserve_on_fresh_pages(&mut self, bytes: usize) {
-        assert!(
-            !self.open,
-            "fresh-page room is asked for before the layout opens"
-        );
+    pub(crate) fn reserve_back_room(&mut self, bytes: usize) {
+        assert!(!self.open, "back room is asked for before the layout opens");
         self.fresh_extra = bytes;
     }
 
-    /// `count` values from the room [`Self::reserve_on_fresh_pages`] asked
-    /// for, unwritten and zero (they are on fresh pages), when the open layout
-    /// took it and allocated anew; `None` otherwise.
-    pub(crate) fn fresh_room<T>(&mut self, count: usize) -> Option<Region<T>> {
-        if !(self.fresh_extra_open && self.zeroed) {
+    /// `count` values from the room [`Self::reserve_back_room`] asked for,
+    /// unwritten, with whether they are zero (the layout allocated anew on
+    /// fresh pages); `None` when no room was asked for or it was handed out.
+    pub(crate) fn back_room<T>(&mut self, count: usize) -> Option<(Region<T>, bool)> {
+        if !self.fresh_extra_open {
             return None;
         }
         let bytes = region_bytes::<T>(count);
         assert!(
             bytes <= self.fresh_extra,
-            "fresh-page room asked for more than was reserved"
+            "back room asked for more than was reserved"
         );
         self.fresh_extra_open = false;
         assert!(
@@ -292,7 +287,7 @@ impl Workspace {
             "workspace sized below its layout"
         );
         self.back -= bytes;
-        Some(self.region_at::<T>(self.back, count))
+        Some((self.region_at::<T>(self.back, count), self.zeroed))
     }
 
     /// Raises the shortest match the frame's sequences carry, for a match
@@ -367,11 +362,10 @@ impl Workspace {
                 self.sequence_floor,
             ))
             .expect("workspace size overflows usize");
-        // The fresh-page room joins only a layout already on fresh pages.
-        self.fresh_extra_open = self.fresh_extra > 0
-            && SYSTEM_ALLOCATOR
-            && total >= FRESH_PAGES_FROM
-            && total.checked_add(self.fresh_extra).is_some();
+        // The back room joins every layout: a holder without it would take an
+        // allocation of its own each frame instead.
+        self.fresh_extra_open =
+            self.fresh_extra > 0 && total.checked_add(self.fresh_extra).is_some();
         if self.fresh_extra_open {
             total += self.fresh_extra;
         }
@@ -857,6 +851,17 @@ impl<T: Copy> Region<T> {
     }
 }
 
+/// What a table laid out in the back room ([`Table::bind_back_room`]) holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BackRoom {
+    /// Zero bytes: the layout allocated anew on fresh pages.
+    Zeroed,
+    /// What the holder wrote there in an earlier layout, untouched since.
+    Kept,
+    /// Bytes nobody has written for the holder; it writes before reading.
+    Unwritten,
+}
+
 /// A match-finder table: a region of the context's workspace, or an allocation
 /// of its own for a copy that must outlive a layout (a dictionary snapshot, a
 /// table a caller built by hand).
@@ -976,18 +981,31 @@ impl<T: Copy> Table<MaybeUninit<T>> {
         self.own = Vec::new();
     }
 
-    /// Lays the table out in the room [`Workspace::reserve_on_fresh_pages`]
-    /// asked for, when the open layout took it: `count` values, zero bytes on
-    /// fresh pages. Returns `false`, leaving the table as it was, otherwise.
-    pub(crate) fn bind_fresh_room(&mut self, workspace: &mut Workspace, count: usize) -> bool {
-        match workspace.fresh_room::<MaybeUninit<T>>(count) {
-            Some(region) => {
-                self.view = region;
-                self.own = Vec::new();
-                true
-            }
-            None => false,
-        }
+    /// Lays the table out in the room [`Workspace::reserve_back_room`] asked
+    /// for: `count` values. Returns what they hold, or `None`, leaving the
+    /// table as it was, when the layout has no such room.
+    pub(crate) fn bind_back_room(
+        &mut self,
+        workspace: &mut Workspace,
+        count: usize,
+    ) -> Option<BackRoom> {
+        let (region, zeroed) = workspace.back_room::<MaybeUninit<T>>(count)?;
+        // The same bytes of the same allocation as the last layout, never
+        // written since by anyone else (every region is laid out anew with
+        // every layout, and no two share a byte).
+        let kept = self.own.capacity() == 0
+            && region.generation == self.view.generation
+            && region.ptr == self.view.ptr
+            && region.len == self.view.len;
+        self.view = region;
+        self.own = Vec::new();
+        Some(if zeroed {
+            BackRoom::Zeroed
+        } else if kept {
+            BackRoom::Kept
+        } else {
+            BackRoom::Unwritten
+        })
     }
 }
 
@@ -1056,20 +1074,28 @@ impl<T: Copy> core::ops::DerefMut for Table<T> {
 /// [`Matcher::fill_in_place`]: crate::encoding::Matcher::fill_in_place
 /// [`Matcher`]: crate::encoding::Matcher
 pub struct HistoryBuf {
+    /// Where the `len` bytes held are read: the room, or bytes borrowed from
+    /// elsewhere while `borrowed` is set.
     ptr: NonNull<u8>,
+    /// The room this buffer writes into, `capacity` bytes.
+    room: NonNull<u8>,
     capacity: usize,
     len: usize,
     /// Bytes from the room's start that have been written since it became this
-    /// buffer's, at least `len`: what [`Self::grow_for_read`] can hand out
-    /// again without writing it first.
+    /// buffer's, at least `len` unless the bytes are borrowed: what
+    /// [`Self::grow_for_read`] can hand out again without writing it first.
     written: usize,
     /// Backs the room when the buffer owns it: its length stays `0` and its
     /// capacity is the room, which this type manages.
     own: Vec<u8>,
+    /// The bytes held are borrowed (see [`Self::extend_borrowed`]), not in
+    /// the room: every write first copies them into it.
+    borrowed: bool,
 }
 
 // SAFETY: the buffer is the sole handle to its room, whether carved from the
-// context's workspace or owned.
+// context's workspace or owned, and only reads bytes it borrows, which
+// `extend_borrowed`'s caller keeps valid and unchanged.
 unsafe impl Send for HistoryBuf {}
 // SAFETY: `&HistoryBuf` only reads.
 unsafe impl Sync for HistoryBuf {}
@@ -1079,10 +1105,12 @@ impl HistoryBuf {
     pub const fn new() -> Self {
         Self {
             ptr: NonNull::dangling(),
+            room: NonNull::dangling(),
             capacity: 0,
             len: 0,
             written: 0,
             own: Vec::new(),
+            borrowed: false,
         }
     }
 
@@ -1102,25 +1130,118 @@ impl HistoryBuf {
     pub(crate) fn bind(&mut self, workspace: &mut Workspace, capacity: usize) {
         let capacity = capacity.max(self.len);
         let room = workspace.history_room(capacity);
-        if self.ptr != room.ptr {
-            // SAFETY: the old room is live and holds `len` written bytes (see
-            // above), and the new one has room for them; `copy` allows the two
-            // to overlap within one allocation.
-            unsafe { core::ptr::copy(self.ptr.as_ptr(), room.ptr.as_ptr(), self.len) };
+        if self.borrowed {
+            // The bytes stay where they are borrowed from; the new room holds
+            // nothing yet, and has room for them when a write copies them in.
+            self.written = 0;
+        } else {
+            // A fresh buffer holds nothing: skip the libc call a zero-length
+            // copy still costs on every new frame.
+            if self.len != 0 && self.ptr != room.ptr {
+                // SAFETY: the old room is live and holds `len` written bytes
+                // (see above), and the new one has room for them; `copy`
+                // allows the two to overlap within one allocation.
+                unsafe { core::ptr::copy(self.ptr.as_ptr(), room.ptr.as_ptr(), self.len) };
+            }
+            self.ptr = room.ptr;
+            // Only the bytes carried over are known written in the new layout.
+            self.written = self.len;
         }
-        self.ptr = room.ptr;
+        self.room = room.ptr;
         self.capacity = capacity;
-        // Only the bytes carried over are known written in the new layout.
-        self.written = self.len;
         self.own = Vec::new();
         workspace.release_retired();
     }
 
     /// Moves the bytes into a room of their own, for a matcher leaving the
-    /// context whose workspace holds them.
+    /// context whose workspace holds them. Borrowed bytes are copied in too:
+    /// they are borrowed from the context's dictionary, which stays with the
+    /// context.
     pub(crate) fn leave_workspace(&mut self) {
-        if self.own.capacity() == 0 && self.capacity != 0 {
+        if self.borrowed || (self.own.capacity() == 0 && self.capacity != 0) {
             self.move_room(self.len);
+        }
+    }
+
+    /// Appends `region[range]` by reference rather than by copy when the
+    /// buffer holds nothing else yet, or it continues the bytes it already
+    /// borrows from the same region: a dictionary committed ahead of input that
+    /// a frame reads in place is then never copied, as upstream zstd reads an
+    /// attached dictionary from the `CDict`'s own buffer. Copied like
+    /// [`Self::extend_from_slice`] otherwise, and copied in by the first write
+    /// after.
+    ///
+    /// The whole `region` rather than the chunk alone: the bytes are read
+    /// through a pointer taken from it, which may read every later chunk of it
+    /// that continues the borrow. A pointer taken from one chunk's slice may
+    /// read that chunk only, so reading the next one through it is undefined
+    /// behaviour even where the bytes are adjacent.
+    ///
+    /// # Safety
+    ///
+    /// `region` must stay valid and unchanged while the buffer holds any of it
+    /// borrowed: until a write or [`Self::release_borrowed`] copies it in, or
+    /// its length drops to zero. Calls that continue a borrow pass the same
+    /// region.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `range` is not inside `region`.
+    pub(crate) unsafe fn extend_borrowed(&mut self, region: &[u8], range: core::ops::Range<usize>) {
+        let bytes = &region[range.clone()];
+        if bytes.is_empty() {
+            return;
+        }
+        // From the region's own pointer, never through `bytes`, so it keeps the
+        // whole region's permission.
+        let start = region.as_ptr().wrapping_add(range.start);
+        if self.len == 0 {
+            // SAFETY: `start` points into `region`, a live slice, so it is non-null.
+            self.ptr = unsafe { NonNull::new_unchecked(start.cast_mut()) };
+            self.len = bytes.len();
+            self.borrowed = true;
+            return;
+        }
+        if self.borrowed && core::ptr::eq(self.ptr.as_ptr().wrapping_add(self.len), start) {
+            self.len += bytes.len();
+            return;
+        }
+        self.extend_from_slice(bytes);
+    }
+
+    /// Copies borrowed bytes in, before what they are borrowed from goes
+    /// away. Copied rather than dropped: a matcher reads the floor of its next
+    /// positions off the history's length.
+    pub(crate) fn release_borrowed(&mut self) {
+        self.own_held();
+    }
+
+    /// Copies borrowed bytes into the room ahead of a write that leaves
+    /// `needed` bytes held, moving to a room of `grown` bytes when the room
+    /// is short of `needed`.
+    #[cold]
+    #[inline(never)]
+    fn take_borrowed(&mut self, needed: usize, grown: usize) {
+        debug_assert!(self.borrowed);
+        if needed > self.capacity {
+            self.move_room(grown.max(needed));
+        } else {
+            // SAFETY: the room has `capacity >= needed >= len` bytes, and the
+            // borrowed bytes lie elsewhere (never in this room).
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.ptr.as_ptr(), self.room.as_ptr(), self.len)
+            };
+            self.ptr = self.room;
+            self.written = self.written.max(self.len);
+            self.borrowed = false;
+        }
+    }
+
+    /// [`Self::take_borrowed`] for a write that keeps the length.
+    #[inline]
+    fn own_held(&mut self) {
+        if self.borrowed {
+            self.take_borrowed(self.len, self.len);
         }
     }
 
@@ -1148,11 +1269,17 @@ impl HistoryBuf {
     /// Drops every byte, keeping the room.
     pub fn clear(&mut self) {
         self.len = 0;
+        self.ptr = self.room;
+        self.borrowed = false;
     }
 
     /// Keeps the first `len` bytes; a no-op when fewer are held.
     pub fn truncate(&mut self, len: usize) {
-        self.len = self.len.min(len);
+        if len == 0 {
+            self.clear();
+        } else {
+            self.len = self.len.min(len);
+        }
     }
 
     /// Makes room for `additional` more bytes, at least doubling the room when
@@ -1161,16 +1288,43 @@ impl HistoryBuf {
     /// # Panics
     ///
     /// Panics when the length would overflow `usize`.
+    ///
+    /// Borrowed bytes the room already has space for stay borrowed: a
+    /// reservation writes nothing, and the next write copies them in itself,
+    /// unless it is more bytes continuing the borrow (a dictionary primed in
+    /// chunks), which are then never copied at all.
     pub fn reserve(&mut self, additional: usize) {
         let needed = self
             .len
             .checked_add(additional)
             .expect("history length overflows usize");
-        if needed > self.capacity {
-            // A room too large to double is outgrown by exactly what is needed.
-            let doubled = self.capacity.checked_mul(2).unwrap_or(needed);
+        if !self.borrowed || needed > self.capacity {
+            self.room_for_write(needed);
+        }
+    }
+
+    /// Makes the buffer writable up to `needed` bytes held: copies borrowed
+    /// bytes in and moves to a larger room, at least doubling it, when the
+    /// room is short.
+    #[inline]
+    fn room_for_write(&mut self, needed: usize) {
+        // A room too large to double is outgrown by exactly what is needed.
+        let doubled = self.capacity.checked_mul(2).unwrap_or(needed);
+        if self.borrowed {
+            self.take_borrowed(needed, doubled);
+        } else if needed > self.capacity {
             self.move_room(needed.max(doubled));
         }
+    }
+
+    /// [`Self::room_for_write`] for `additional` bytes past the length.
+    #[inline]
+    fn room_for_append(&mut self, additional: usize) {
+        let needed = self
+            .len
+            .checked_add(additional)
+            .expect("history length overflows usize");
+        self.room_for_write(needed);
     }
 
     /// Makes room for exactly `additional` more bytes when it has to move.
@@ -1179,15 +1333,17 @@ impl HistoryBuf {
             .len
             .checked_add(additional)
             .expect("history length overflows usize");
-        if needed > self.capacity {
+        if self.borrowed {
+            self.take_borrowed(needed, needed);
+        } else if needed > self.capacity {
             self.move_room(needed);
         }
     }
 
     /// Appends `bytes`.
     pub fn extend_from_slice(&mut self, bytes: &[u8]) {
-        self.reserve(bytes.len());
-        // SAFETY: `reserve` left room for `bytes.len()` more bytes past `len`,
+        self.room_for_append(bytes.len());
+        // SAFETY: the room is this buffer's, with space for `bytes.len()` more bytes past `len`,
         // and `bytes` is borrowed from elsewhere, never from this room.
         unsafe {
             core::ptr::copy_nonoverlapping(
@@ -1201,8 +1357,8 @@ impl HistoryBuf {
     }
 
     pub(crate) fn push(&mut self, byte: u8) {
-        self.reserve(1);
-        // SAFETY: `reserve` left room for one more byte past `len`.
+        self.room_for_append(1);
+        // SAFETY: the room is this buffer's, with space for one more byte past `len`.
         unsafe { self.ptr.as_ptr().add(self.len).write(byte) };
         self.len += 1;
         self.written = self.written.max(self.len);
@@ -1210,12 +1366,14 @@ impl HistoryBuf {
 
     /// Sets the length to `len`, writing `value` into any bytes it adds.
     pub(crate) fn resize(&mut self, len: usize, value: u8) {
-        if len > self.len {
-            self.reserve(len - self.len);
-            // SAFETY: `reserve` left room up to `len`.
-            unsafe {
-                core::ptr::write_bytes(self.ptr.as_ptr().add(self.len), value, len - self.len);
-            }
+        if len <= self.len {
+            self.truncate(len);
+            return;
+        }
+        self.room_for_append(len - self.len);
+        // SAFETY: the room is this buffer's, with space up to `len`.
+        unsafe {
+            core::ptr::write_bytes(self.ptr.as_ptr().add(self.len), value, len - self.len);
         }
         self.len = len;
         self.written = self.written.max(self.len);
@@ -1229,10 +1387,10 @@ impl HistoryBuf {
         if len <= self.len {
             return;
         }
-        self.reserve(len - self.len);
+        self.room_for_append(len - self.len);
         let fresh = self.written.max(self.len);
         if len > fresh {
-            // SAFETY: `reserve` left room up to `len`.
+            // SAFETY: the room is this buffer's, with space up to `len`.
             unsafe { core::ptr::write_bytes(self.ptr.as_ptr().add(fresh), 0, len - fresh) };
             self.written = len;
         }
@@ -1248,6 +1406,17 @@ impl HistoryBuf {
     /// Panics when `count` exceeds the length.
     pub fn drain_front(&mut self, count: usize) {
         assert!(count <= self.len, "draining past the history's end");
+        if self.borrowed {
+            // Borrowed bytes move nothing: the read just starts later.
+            if count == self.len {
+                self.clear();
+            } else {
+                // SAFETY: `count < len`, inside the borrowed bytes.
+                self.ptr = unsafe { self.ptr.add(count) };
+                self.len -= count;
+            }
+            return;
+        }
         // SAFETY: both ranges lie within the written `len` bytes; `copy`
         // handles the overlap.
         unsafe {
@@ -1264,9 +1433,12 @@ impl HistoryBuf {
     /// and beyond: a ring keeps its older segment past `len` after it wraps
     /// (see [`Self::wrap_tail`]).
     pub(crate) fn room(&self) -> &[u8] {
+        // Only a ring reads the room, after `wrap_tail` has copied any
+        // borrowed bytes in.
+        debug_assert!(!self.borrowed, "reading the room of borrowed bytes");
         // SAFETY: the first `written` bytes of the room are initialized, and
         // `written <= capacity`.
-        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.written) }
+        unsafe { core::slice::from_raw_parts(self.room.as_ptr(), self.written) }
     }
 
     /// Moves the bytes from `from` to the end to the front and keeps only
@@ -1278,6 +1450,7 @@ impl HistoryBuf {
     /// Panics when `from` exceeds the length.
     pub(crate) fn wrap_tail(&mut self, from: usize) {
         assert!(from <= self.len, "wrapping past the history's end");
+        self.own_held();
         let tail = self.len - from;
         // SAFETY: both ranges lie within the written bytes; `copy` handles an
         // overlap.
@@ -1294,6 +1467,7 @@ impl HistoryBuf {
     /// already written (which would leave unwritten bytes inside
     /// [`Self::room`]), or run past the room.
     pub(crate) fn write_room(&mut self, at: usize, bytes: &[u8]) {
+        self.own_held();
         assert!(
             at >= self.len && at <= self.written && at + bytes.len() <= self.capacity,
             "room write outside the written room past the length",
@@ -1309,11 +1483,12 @@ impl HistoryBuf {
     /// Puts `len` bytes the room holds past the length, from `at`, in front of
     /// the bytes held: the ring's older segment rejoining its newer one.
     pub(crate) fn prepend_from_room(&mut self, at: usize, len: usize) {
+        self.own_held();
         // Copied out first: the held bytes move up over the room they occupy.
         let older: Vec<u8> = self.room()[at..at + len].to_vec();
         let held = self.len;
-        self.reserve(len);
-        // SAFETY: `reserve` left room for `held + len` bytes; `copy` handles
+        self.room_for_append(len);
+        // SAFETY: the room is this buffer's, with space for `held + len` bytes; `copy` handles
         // the overlap of the held bytes with their new place, and `older` is
         // a separate allocation.
         unsafe {
@@ -1324,18 +1499,21 @@ impl HistoryBuf {
         self.written = self.written.max(self.len);
     }
 
-    /// Moves the written bytes into an owned room of `capacity` bytes.
+    /// Moves the bytes held, from the room or from where they are borrowed,
+    /// into an owned room of `capacity` bytes.
     fn move_room(&mut self, capacity: usize) {
         let mut own: Vec<u8> = Vec::with_capacity(capacity);
-        // SAFETY: the new room has space for `len` bytes, and the old room
-        // holds them; the two allocations are distinct.
+        // SAFETY: the new room has space for `len` bytes, and `ptr` reads
+        // them; the two allocations are distinct.
         unsafe { core::ptr::copy_nonoverlapping(self.ptr.as_ptr(), own.as_mut_ptr(), self.len) };
         // SAFETY: a `Vec`'s buffer pointer is never null.
-        self.ptr = unsafe { NonNull::new_unchecked(own.as_mut_ptr()) };
+        self.room = unsafe { NonNull::new_unchecked(own.as_mut_ptr()) };
+        self.ptr = self.room;
         self.capacity = own.capacity();
         // The new room holds the copied bytes and nothing else.
         self.written = self.len;
         self.own = own;
+        self.borrowed = false;
     }
 }
 
@@ -1370,13 +1548,16 @@ impl From<Vec<u8>> for HistoryBuf {
         // written, and this buffer's `len` claims them.
         // SAFETY: shrinking a `Vec`'s length to 0 needs no drop for `u8`.
         unsafe { bytes.set_len(0) };
+        // SAFETY: a `Vec`'s buffer pointer is never null.
+        let room = unsafe { NonNull::new_unchecked(bytes.as_mut_ptr()) };
         Self {
-            // SAFETY: a `Vec`'s buffer pointer is never null.
-            ptr: unsafe { NonNull::new_unchecked(bytes.as_mut_ptr()) },
+            ptr: room,
+            room,
             capacity: bytes.capacity(),
             len,
             written: len,
             own: bytes,
+            borrowed: false,
         }
     }
 }
@@ -1393,6 +1574,8 @@ impl core::ops::Deref for HistoryBuf {
 
 impl core::ops::DerefMut for HistoryBuf {
     fn deref_mut(&mut self) -> &mut [u8] {
+        // Borrowed bytes are never written where they are borrowed from.
+        self.own_held();
         // SAFETY: as `deref`, with `&mut self` making the access exclusive.
         unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
@@ -1403,6 +1586,7 @@ impl core::fmt::Debug for HistoryBuf {
         f.debug_struct("HistoryBuf")
             .field("len", &self.len)
             .field("capacity", &self.capacity)
+            .field("borrowed", &self.borrowed)
             .finish()
     }
 }

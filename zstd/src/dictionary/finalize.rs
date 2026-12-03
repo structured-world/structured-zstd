@@ -268,7 +268,11 @@ fn count_samples<'s>(
     // that changes, so its matcher and scratch are kept.
     if compressor.as_ref().is_none_or(|(built, _)| *built != level) {
         let recorder = Recorder {
-            inner: MatchGeneratorDriver::new(BLOCK_SIZE_MAX, 1),
+            inner: MatchGeneratorDriver::for_level(
+                BLOCK_SIZE_MAX,
+                1,
+                CompressionLevel::from_level(level),
+            ),
             blocks: Vec::new(),
             sequences: Vec::new(),
         };

@@ -842,7 +842,8 @@ fn dfast_dictionary_all_kernel_tiers_emit_identical_sequences() {
         driver.reset(CompressionLevel::Level(3));
         let mut seqs = Vec::new();
         crate::encoding::fastpath::with_encode_tier!(tier, K => {
-            driver.prime_with_dictionary_with::<K>(&dict, [1, 4, 8], None);
+            // SAFETY: copied, not borrowed.
+            unsafe { driver.prime_with_dictionary_with::<K>(&dict, [1, 4, 8], None, false) };
             assert_eq!(
                 driver.active_backend(),
                 super::super::strategy::BackendTag::Dfast,
@@ -2042,42 +2043,47 @@ fn an_input_the_size_of_the_window_lays_out_its_bytes() {
 /// drops the capacity the reset just kept.
 #[test]
 fn restoring_a_snapshot_keeps_the_block_queue_allocation() {
-    use alloc::collections::VecDeque;
-    let queue = |len: usize| -> VecDeque<usize> { (0..len).collect() };
+    use crate::encoding::block_ledger::BlockLedger;
+    let entries: alloc::vec::Vec<usize> = (0..64).collect();
 
     let mut live = DfastMatchGenerator::new(1 << 16);
-    live.window_blocks = queue(64);
+    live.window_blocks = BlockLedger::from_slice(&entries);
     live.window_blocks.clear();
-    let kept = live.window_blocks.capacity();
+    let kept = live.window_blocks.heap_capacity();
+    assert!(kept > 0, "64 blocks spill to the heap");
     let mut snapshot = DfastMatchGenerator::new(1 << 16);
-    snapshot.window_blocks = queue(2);
+    snapshot.window_blocks = BlockLedger::from_slice(&entries[..2]);
     live.restore_snapshot(&mut snapshot);
-    assert_eq!(live.window_blocks, queue(2));
+    assert_eq!(live.window_blocks.to_vec(), entries[..2]);
     assert!(
-        live.window_blocks.capacity() >= kept,
+        live.window_blocks.heap_capacity() >= kept,
         "the dfast queue was reallocated at {} for a room of {kept}",
-        live.window_blocks.capacity()
+        live.window_blocks.heap_capacity()
     );
     assert_eq!(
-        snapshot.window_blocks,
-        queue(2),
+        snapshot.window_blocks.to_vec(),
+        entries[..2],
         "the snapshot keeps its own"
     );
 
     let mut live = RowMatchGenerator::new(1 << 16);
-    live.chunk_lens = queue(64);
+    live.chunk_lens = BlockLedger::from_slice(&entries);
     live.chunk_lens.clear();
-    let kept = live.chunk_lens.capacity();
+    let kept = live.chunk_lens.heap_capacity();
     let mut snapshot = RowMatchGenerator::new(1 << 16);
-    snapshot.chunk_lens = queue(2);
+    snapshot.chunk_lens = BlockLedger::from_slice(&entries[..2]);
     live.restore_snapshot(&mut snapshot);
-    assert_eq!(live.chunk_lens, queue(2));
+    assert_eq!(live.chunk_lens.to_vec(), entries[..2]);
     assert!(
-        live.chunk_lens.capacity() >= kept,
+        live.chunk_lens.heap_capacity() >= kept,
         "the row queue was reallocated at {} for a room of {kept}",
-        live.chunk_lens.capacity()
+        live.chunk_lens.heap_capacity()
     );
-    assert_eq!(snapshot.chunk_lens, queue(2), "the snapshot keeps its own");
+    assert_eq!(
+        snapshot.chunk_lens.to_vec(),
+        entries[..2],
+        "the snapshot keeps its own"
+    );
 }
 
 /// A stream that can fill its window lays out the window, what sliding leaves
@@ -5356,7 +5362,7 @@ fn dfast_seed_remaining_hashable_starts_seeds_last_short_hash_positions() {
     matcher.commit_input(&block);
     matcher.ensure_hash_tables();
 
-    let current_len = matcher.window_blocks.back().copied().unwrap_or(0);
+    let current_len = matcher.window_blocks.back().unwrap_or(0);
     let current_abs_start = matcher.history_abs_start + matcher.window_size - current_len;
     let seed_start = current_len - DFAST_MIN_MATCH_LEN;
     matcher.seed_remaining_hashable_starts(current_abs_start, current_len, seed_start);
@@ -5402,7 +5408,7 @@ fn dfast_seed_remaining_hashable_starts_skips_the_gap_and_covered_starts() {
         let block = deterministic_high_entropy_bytes(0x7BB2_DA91_441E_C0EF, 64);
         matcher.commit_input(&block);
         matcher.ensure_hash_tables();
-        let current_len = matcher.window_blocks.back().copied().unwrap_or(0);
+        let current_len = matcher.window_blocks.back().unwrap_or(0);
         let current_abs_start = matcher.history_abs_start + matcher.window_size - current_len;
         (matcher, current_abs_start, current_len)
     };
@@ -6163,13 +6169,16 @@ fn a_driver_moved_into_a_context_releases_its_own_workspace() {
     let mut driver = MatchGeneratorDriver::new(1 << 17, 1);
     driver.reset(CompressionLevel::Level(3));
     assert!(
-        driver.own_workspace.capacity() > 0,
+        driver
+            .own_workspace
+            .as_deref()
+            .is_some_and(|own| own.capacity() > 0),
         "a reset on its own lays the driver out in a workspace of its own",
     );
     let mut context = Workspace::new();
     context.begin_layout(1 << 17, no_trailing, IngestPlan::Stream);
     driver.reset_in_workspace(CompressionLevel::Level(3), &mut context);
-    assert_eq!(driver.own_workspace.capacity(), 0);
+    assert!(driver.own_workspace.is_none());
     // The driver still works from the context's workspace.
     driver.commit_input(b"abcabcabcabcabcabcabcabc");
     let mut sequences = 0;
@@ -6188,10 +6197,13 @@ fn a_driver_counts_its_own_workspace_and_not_a_contexts() {
         let mut driver = MatchGeneratorDriver::new(1 << 17, 1);
         driver.reset(level);
         let own = driver.heap_size();
+        let own_workspace = driver
+            .own_workspace
+            .as_deref()
+            .map_or(0, Workspace::heap_bytes);
         assert!(
-            own >= driver.own_workspace.heap_bytes() && driver.own_workspace.heap_bytes() > 0,
-            "{level:?}: {own} bytes reported for a workspace of {}",
-            driver.own_workspace.heap_bytes(),
+            own >= own_workspace && own_workspace > 0,
+            "{level:?}: {own} bytes reported for a workspace of {own_workspace}",
         );
 
         let mut context = Workspace::new();
@@ -6221,7 +6233,7 @@ fn a_primed_tree_dictionary_restores_into_the_frames_parser_state() {
         driver.reset(level);
         driver.prime_with_dictionary(b"abcdefghABCDEFGHijklmnopqrstuvwx", [1, 4, 8]);
         driver.capture_primed_dictionary(level);
-        let Some((MatcherStorage::HashChain(snapshot), ..)) = &driver.primed else {
+        let Some((MatcherStorage::HashChain(snapshot), ..)) = driver.primed.as_deref() else {
             panic!("{level:?}: a binary-tree snapshot was captured");
         };
         assert_eq!(
@@ -6276,7 +6288,7 @@ fn an_attached_tree_snapshot_leaves_the_live_tables_out() {
     assert!(live_tables > 0);
     driver.capture_primed_dictionary(level);
     assert_eq!(driver.hc_matcher().table.tables.len(), live_tables);
-    let Some((MatcherStorage::HashChain(snapshot), ..)) = &driver.primed else {
+    let Some((MatcherStorage::HashChain(snapshot), ..)) = driver.primed.as_deref() else {
         panic!("a tree level captures a tree snapshot");
     };
     assert!(snapshot.table.tables.is_empty());

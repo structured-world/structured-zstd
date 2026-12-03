@@ -145,16 +145,32 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         HuffmanEncoder { table, writer }
     }
 
-    /// Encodes the data using the provided table
-    /// Writes
-    /// * Table description
-    /// * Encoded data
-    /// * Padding bits to fill up last byte
-    pub fn encode(&mut self, data: &[u8], with_table: bool) {
+    /// Encodes the data in one stream, after the table description when
+    /// `with_table`: upstream zstd's `HUF_compress1X_usingCTable_internal`,
+    /// through the same unrolled loop each of [`Self::encode4x`]'s streams
+    /// takes, with the tier `K`'s burst kernel.
+    pub fn encode<K: EncodeTier>(&mut self, data: &[u8], with_table: bool) {
         if with_table {
             self.write_table();
         }
-        Self::encode_stream(self.table, self.writer, data);
+        let table_log = self.table.table_log();
+        let packed_codes = self.table.packed_codes();
+        let bytes_written = self.writer.with_aligned_output_mut(|output| {
+            let dst_capacity = Self::huf_tight_compress_bound(data.len(), table_log);
+            // `None` only for a capacity of 8 bytes or less, which the bound
+            // never yields: it is at least 24.
+            let mut bit_c = super::huf_cstream::HufCStream::new(output, dst_capacity)
+                .expect("huf_tight_compress_bound is above 8 bytes");
+            Self::encode_one_stream::<K>(packed_codes, &mut bit_c, data, table_log);
+            bit_c.close()
+        });
+        // As in `encode4x`: zero means the stream overflowed a bound sized to
+        // hold it, which would write an empty stream.
+        assert!(
+            bytes_written > 0,
+            "HufCStream::close overflowed dst_capacity; \
+             huf_tight_compress_bound is undersized for table_log={table_log}",
+        );
     }
 
     /// Encodes the data using the provided table in 4 concatenated streams.
@@ -339,27 +355,6 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         // register-resident (upstream zstd's `HUF_CStream_t` shape) instead of
         // reloading them from `*bit_c` per symbol. Byte-identical output.
         bit_c.encode_unrolled::<K, K_UNROLL, K_FAST_FLUSH, K_LAST_FAST>(table, data);
-    }
-
-    /// Encode one stream and pad it to fill the last byte
-    fn encode_stream<VV: AsMut<Vec<u8>>>(
-        table: &HuffmanTable,
-        writer: &mut BitWriter<VV>,
-        data: &[u8],
-    ) {
-        for symbol in data.iter().rev() {
-            debug_assert!((*symbol as usize) < table.alphabet_len);
-            let (code, num_bits) = unpack_code(table.packed_codes[*symbol as usize]);
-            debug_assert!(num_bits > 0);
-            writer.write_bits(code, num_bits as usize);
-        }
-
-        let bits_to_fill = writer.misaligned();
-        if bits_to_fill == 0 {
-            writer.write_bits(1u32, 8);
-        } else {
-            writer.write_bits(1u32, bits_to_fill);
-        }
     }
 
     /// Per-symbol weights into a caller's buffer; see
@@ -1220,14 +1215,18 @@ impl HuffmanTable {
     ) -> Option<Self> {
         debug_assert!(leaves.len() > 1 && alphabet_len <= MAX_HUFFMAN_ALPHABET);
         let mut nb_bits_of = [0u8; MAX_HUFFMAN_ALPHABET];
-        let mut per_nb_bits = [0u16; 13];
+        // Sixteen ranks for thirteen lengths: a length masked to four bits
+        // indexes them with no bounds check in either loop below, where one
+        // per leaf and one per symbol stood (a length is at most `table_log`,
+        // twelve).
+        let mut per_nb_bits = [0u16; 16];
         // What the code costs is read in the pass that lays the lengths out,
         // so asking whether to go on adds one product a leaf to it.
         let mut payload_bits = 0usize;
         for leaf in leaves {
             debug_assert!((1..=table_log).contains(&(leaf.nb_bits as usize)));
             nb_bits_of[leaf.symbol as usize] = leaf.nb_bits;
-            per_nb_bits[leaf.nb_bits as usize] += 1;
+            per_nb_bits[usize::from(leaf.nb_bits & 15)] += 1;
             payload_bits += leaf.count as usize * leaf.nb_bits as usize;
         }
         if refuse(&CodeShape {
@@ -1240,7 +1239,7 @@ impl HuffmanTable {
             return None;
         }
         let mut table = Self::emptied(spare.take(), alphabet_len, table_log);
-        let mut val_per_rank = [0u16; 13];
+        let mut val_per_rank = [0u16; 16];
         let mut min = 0u16;
         for nb_bits in (1..=table_log).rev() {
             val_per_rank[nb_bits] = min;
@@ -1255,8 +1254,9 @@ impl HuffmanTable {
             // them the empty code with no branch on presence (upstream zstd
             // `HUF_buildCTableFromTree` walks every symbol through
             // `valPerRank` the same way).
-            let value = val_per_rank[nb_bits as usize];
-            val_per_rank[nb_bits as usize] += u16::from(nb_bits != 0);
+            let rank = usize::from(nb_bits & 15);
+            let value = val_per_rank[rank];
+            val_per_rank[rank] += u16::from(nb_bits != 0);
             *slot = super::huf_cstream::pack_huf_celt(value as u32, nb_bits);
         }
         Some(table)
@@ -1872,8 +1872,9 @@ fn build_limited_weights(counts: &[usize], max_nb_bits: usize) -> WeightBuf {
 pub(crate) struct CodeShape {
     /// Bits the counted symbols take under the code.
     pub(crate) payload_bits: usize,
-    /// How many symbols take each code length.
-    per_nb_bits: [u16; 13],
+    /// How many symbols take each code length (thirteen used, padded to
+    /// sixteen so a masked length indexes it unchecked).
+    per_nb_bits: [u16; 16],
     /// The code length of the alphabet's last symbol, 0 when it does not
     /// occur. A description lists a weight for every symbol below it.
     last_nb_bits: u8,
@@ -1972,17 +1973,22 @@ impl WeightScratch {
         unsafe { self.weight_fse_table[0].assume_init_mut() }
     }
 
-    /// Lays the description's FSE table out in the open `workspace`, for the
-    /// frame being laid out, when the layout took the fresh-page room asked
-    /// for it ([`Self::workspace_bytes`]): there it already reads as a blank
-    /// table (every field of [`fse_encoder::FSETable::blank`] is zero) and is
-    /// not written first, since clearing four kibibytes faults in pages the
-    /// description's few symbols never reach. Otherwise the table keeps the
-    /// allocation it has, as before, cleared on first use.
+    /// Lays the description's FSE table out in the open `workspace`, in the
+    /// back room asked for it ([`Self::workspace_bytes`]), so a context built
+    /// per frame takes no allocation for it. On fresh pages it already reads as
+    /// a blank table (every field of [`fse_encoder::FSETable::blank`] is zero)
+    /// and is not written first, since clearing four kibibytes faults in pages
+    /// the description's few symbols never reach; where an earlier layout left
+    /// the table built it stays as it is; otherwise it is cleared on first use.
     pub(crate) fn bind(&mut self, workspace: &mut Workspace) {
-        if self.weight_fse_table.bind_fresh_room(workspace, 1) {
-            // Zero bytes are a blank table.
-            self.weight_fse_ready = true;
+        if let Some(room) = self.weight_fse_table.bind_back_room(workspace, 1) {
+            match room {
+                // Zero bytes are a blank table.
+                crate::encoding::workspace::BackRoom::Zeroed => self.weight_fse_ready = true,
+                // A table an earlier build left: valid, as ready as it was.
+                crate::encoding::workspace::BackRoom::Kept => {}
+                crate::encoding::workspace::BackRoom::Unwritten => self.weight_fse_ready = false,
+            }
         } else if self.weight_fse_table.owned_bytes() == 0 {
             // No room this frame: a room of an earlier layout must not outlive
             // it, so the table takes one of its own on first use and keeps it.
@@ -2000,8 +2006,7 @@ impl WeightScratch {
         }
     }
 
-    /// Fresh-page room [`Self::bind`] carves
-    /// ([`Workspace::reserve_on_fresh_pages`]).
+    /// Back room [`Self::bind`] carves ([`Workspace::reserve_back_room`]).
     pub(crate) fn workspace_bytes() -> usize {
         crate::encoding::workspace::region_bytes::<fse_encoder::FSETable>(1)
     }

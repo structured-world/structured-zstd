@@ -864,8 +864,8 @@ fn heap_size_counts_the_retained_weight_scratch() {
 }
 
 // Regression test: `heap_size()` must count the retained Huffman tables
-// (the active `last_huff_table` and the recycled `huff_table_spare`).
-// A reused context that parks a table would otherwise under-report its
+// (the active `last_huff_table` and the one a replacement parks for the next
+// build). A reused context that parks a table would otherwise under-report its
 // footprint through the public size API.
 #[test]
 fn heap_size_counts_active_and_spare_huffman_tables() {
@@ -877,23 +877,23 @@ fn heap_size_counts_active_and_spare_huffman_tables() {
     );
     let active_bytes = active.heap_size();
     assert!(active_bytes > 0, "built table must own heap buffers");
-    compressor.state.last_huff_table = Some(active);
+    compressor.state.replace_huff_table(active);
     assert_eq!(
         compressor.heap_size(),
         base + active_bytes,
         "heap_size must include the active last_huff_table"
     );
 
-    let spare = crate::huff0::huff0_encoder::HuffmanTable::build_from_data(
+    let next = crate::huff0::huff0_encoder::HuffmanTable::build_from_data(
         b"the quick brown fox jumps over the lazy dog",
     );
-    let spare_bytes = spare.heap_size();
-    assert!(spare_bytes > 0, "built table must own heap buffers");
-    compressor.state.huff_table_spare = Some(spare);
+    let next_bytes = next.heap_size();
+    assert!(next_bytes > 0, "built table must own heap buffers");
+    compressor.state.replace_huff_table(next);
     assert_eq!(
         compressor.heap_size(),
-        base + active_bytes + spare_bytes,
-        "heap_size must include the parked huff_table_spare"
+        base + active_bytes + next_bytes,
+        "heap_size must include the table the replacement parked"
     );
 }
 
@@ -945,6 +945,49 @@ fn a_borrowed_dictionary_writes_the_frame_an_owned_one_writes() {
             borrowed_frame == owned_frame,
             "{level:?}: a borrowed dictionary writes another frame"
         );
+    }
+}
+
+/// The default compressor built over a borrowed prepared dictionary writes,
+/// through the one-shot entry point, the frames a compressor owning a clone
+/// writes, one fresh compressor per frame and at every level.
+#[test]
+fn default_compressor_over_a_borrowed_dictionary_writes_the_owned_frames() {
+    let dict_raw = include_bytes!("../../../dict_tests/dictionary");
+    let prepared = super::EncoderDictionary::from_bytes(dict_raw).expect("dict bytes should parse");
+    let payloads = [
+        b"tenant=demo table=orders op=put key=1 value=aaaaabbbbbcccccdddddeeeee\n".repeat(4),
+        b"tenant=demo table=users op=del key=7\n".repeat(30),
+    ];
+    for level in [
+        super::CompressionLevel::Fastest,
+        super::CompressionLevel::Default,
+        super::CompressionLevel::Level(12),
+        super::CompressionLevel::Level(19),
+    ] {
+        for payload in &payloads {
+            let mut owned: FrameCompressor = FrameCompressor::new(level);
+            owned.set_encoder_dictionary(prepared.clone()).unwrap();
+            let owned_frame = owned.compress_independent_frame(payload);
+
+            let mut borrowed: FrameCompressor<
+                &'static [u8],
+                Vec<u8>,
+                _,
+                &super::EncoderDictionary,
+            > = FrameCompressor::new_with_dictionary_hold(level);
+            borrowed.set_encoder_dictionary(&prepared).unwrap();
+            let borrowed_frame = borrowed.compress_independent_frame(payload);
+            assert!(
+                borrowed_frame == owned_frame,
+                "{level:?}: a borrowed dictionary writes another frame"
+            );
+            assert_eq!(
+                borrowed.heap_size() + prepared.heap_size(),
+                owned.heap_size(),
+                "{level:?}: the borrowed dictionary is left out of the footprint"
+            );
+        }
     }
 }
 
@@ -1346,51 +1389,109 @@ fn a_copied_dictionary_frame_past_the_tagged_range_keeps_the_dictionary() {
     }
 }
 
-/// A frame start leaves an FSE slot that still holds the dictionary's table on
-/// that handle, giving it back the seed's form (the offset table a block turned
-/// custom is valid again, a custom seed stays custom), without touching the
-/// reference count; a slot holding another table takes the seed's handle.
+/// A frame borrows the dictionary's entropy tables by address, so replacing
+/// or removing the dictionary between frames must leave no slot of the
+/// compressor reading them.
 #[test]
-fn a_dictionary_fse_seed_still_in_its_slot_is_re_borrowed() {
-    use super::{PreviousFseTable, SharedFseTable, seed_previous_table};
-    let table = |symbol: u8| {
-        SharedFseTable::new(crate::fse::fse_encoder::build_table_from_data(
+fn a_replaced_or_removed_dictionary_leaves_no_table_lent() {
+    use super::{LastHuffTable, PreviousFseTable};
+    let content = include_bytes!("../../../dict_tests/dictionary");
+    let payload = include_bytes!("../../../dict_tests/files/auditd.service");
+    let lends = |compressor: &FrameCompressor| {
+        let tables = &compressor.state.fse_tables;
+        matches!(
+            compressor.state.last_huff_table,
+            LastHuffTable::Dictionary(_)
+        ) || [
+            &tables.ll_previous,
+            &tables.ml_previous,
+            &tables.of_previous,
+        ]
+        .into_iter()
+        .any(|slot| matches!(slot, Some(PreviousFseTable::Dictionary(..))))
+    };
+    let mut compressor: FrameCompressor = FrameCompressor::new(super::CompressionLevel::Level(1));
+    for replace in [true, false] {
+        compressor.set_dictionary_from_bytes(content).unwrap();
+        compressor.compress_independent_frame(payload);
+        assert!(
+            lends(&compressor),
+            "precondition: the frame borrowed the tables"
+        );
+        if replace {
+            let other =
+                super::EncoderDictionary::from_serialized_or_raw_content(&payload[..512]).unwrap();
+            compressor.set_encoder_dictionary(other).unwrap();
+        } else {
+            compressor.clear_dictionary();
+        }
+        assert!(
+            !lends(&compressor),
+            "a table of the dictionary that went is still lent (replace: {replace})"
+        );
+    }
+}
+
+/// A frame start lends each FSE slot the dictionary's own table, by address,
+/// with the coverage that lets a block repeat it unpriced: the offset table
+/// the first block made unrepeatable is repeatable again on the next frame,
+/// and a table that leaves a code without a state never is (a block repeating
+/// it unpriced would code a symbol it cannot carry). Dropping the
+/// dictionary's tables empties the slots that held them and only those.
+#[test]
+fn a_frame_borrows_the_dictionarys_fse_tables() {
+    use super::{CachedDictionaryEntropy, DictionaryFseSeed, FseTables, PreviousFseTable};
+    let seed = |symbol: u8, covered: Option<u8>| DictionaryFseSeed {
+        table: alloc::boxed::Box::new(crate::fse::fse_encoder::build_table_from_data(
             [symbol, symbol, 1, 2, 3].into_iter(),
             5,
             false,
-        ))
+        )),
+        covered,
     };
-    let dictionary = table(7);
-    let seed = Some(PreviousFseTable::Dictionary(dictionary.clone(), 7));
-    let mut slot = Some(PreviousFseTable::Custom(dictionary.clone()));
-    let count = SharedFseTable::strong_count(&dictionary);
-    seed_previous_table(&mut slot, &seed);
-    assert!(
-        matches!(&slot, Some(PreviousFseTable::Dictionary(h, 7)) if SharedFseTable::ptr_eq(h, &dictionary)),
-        "the slot keeps the dictionary's handle, valid again with the seed's coverage"
-    );
-    assert_eq!(SharedFseTable::strong_count(&dictionary), count);
+    let cache = CachedDictionaryEntropy {
+        ll_previous: Some(seed(7, Some(7))),
+        ml_previous: Some(seed(11, None)),
+        of_previous: Some(seed(9, Some(9))),
+        ..Default::default()
+    };
+    let lent = |slot: &Option<PreviousFseTable>, from: &Option<DictionaryFseSeed>| match slot {
+        Some(PreviousFseTable::Dictionary(table, covered)) => {
+            let from = from.as_ref().unwrap();
+            assert!(
+                core::ptr::eq(table.get(), from.table()),
+                "the slot reads the dictionary's own table"
+            );
+            *covered
+        }
+        _ => panic!("the slot holds no dictionary table"),
+    };
+    let mut tables = FseTables::new();
+    // SAFETY (each seed below): `cache` outlives `tables`.
+    unsafe { tables.seed_frame(Some(&cache)) };
+    assert_eq!(lent(&tables.ll_previous, &cache.ll_previous), Some(7));
+    assert_eq!(lent(&tables.ml_previous, &cache.ml_previous), None);
+    assert_eq!(lent(&tables.of_previous, &cache.of_previous), Some(9));
+    tables.end_block();
+    assert_eq!(lent(&tables.of_previous, &cache.of_previous), None);
+    unsafe { tables.seed_frame(Some(&cache)) };
+    assert_eq!(lent(&tables.of_previous, &cache.of_previous), Some(9));
 
-    let mut slot = Some(PreviousFseTable::Custom(table(9)));
-    seed_previous_table(&mut slot, &seed);
+    tables.ml_previous = Some(PreviousFseTable::Custom(super::SharedFseTable::new(
+        crate::fse::fse_encoder::build_table_from_data([4u8, 4, 5].into_iter(), 5, false),
+    )));
+    tables.forget_dictionary();
+    assert!(tables.ll_previous.is_none() && tables.of_previous.is_none());
     assert!(
-        matches!(&slot, Some(PreviousFseTable::Dictionary(h, 7)) if SharedFseTable::ptr_eq(h, &dictionary)),
-        "a slot holding another table takes the seed"
+        matches!(tables.ml_previous, Some(PreviousFseTable::Custom(_))),
+        "a table a block built is the compressor's own and stays"
     );
-
-    // A dictionary table that leaves a code of its alphabet without a state is
-    // seeded custom, and re-borrowing it must not make it valid: a block that
-    // repeated it unpriced would code a symbol the table cannot carry.
-    let partial = table(11);
-    let seed = Some(PreviousFseTable::Custom(partial.clone()));
-    let mut slot = Some(PreviousFseTable::Custom(partial.clone()));
-    let count = SharedFseTable::strong_count(&partial);
-    seed_previous_table(&mut slot, &seed);
+    unsafe { tables.seed_frame(None) };
     assert!(
-        matches!(&slot, Some(PreviousFseTable::Custom(h)) if SharedFseTable::ptr_eq(h, &partial)),
-        "a custom seed still in its slot stays custom on the same handle"
+        tables.ll_previous.is_none()
+            && tables.ml_previous.is_none()
+            && tables.of_previous.is_none()
     );
-    assert_eq!(SharedFseTable::strong_count(&partial), count);
 }
 
 /// A reused compressor keeps the dictionary's Huffman table in place from one
@@ -1436,7 +1537,10 @@ fn a_dictionary_huffman_seed_left_in_place_writes_the_fresh_frame() {
             current = dict;
         }
         let frame = reused.compress_independent_frame(payload);
-        if reused.state.huff_is_dictionary_seed {
+        if matches!(
+            reused.state.last_huff_table,
+            super::LastHuffTable::Dictionary(_)
+        ) {
             saw_seed_kept = true;
         } else {
             saw_seed_replaced = true;
@@ -1634,10 +1738,11 @@ fn a_prepared_dictionary_reports_the_tables_left_with_it() {
             FrameCompressor::new(super::CompressionLevel::from_level(number));
         compressor.set_encoder_dictionary(shared.clone()).unwrap();
         compressor.compress_independent_frame(&small);
-        // Held by the compressor: the dictionary adds its slot alone.
+        // Held by the compressor: the dictionary adds its slots alone, the
+        // table's and the frame parameters'.
         let while_held = shared.heap_size() - prepared;
         assert!(
-            while_held < 256,
+            while_held < 1024,
             "level {number}: {while_held} bytes counted by the dictionary for a table \
              the compressor holds"
         );
@@ -5272,6 +5377,37 @@ fn uncompressed_frame_lays_out_no_compressed_block_scratch() {
     );
 }
 
+/// A frame whose literals go out raw (a negative level's default) never
+/// builds a Huffman table, so its layout holds no room for a weight
+/// description's FSE table, which one coding its literals does.
+#[test]
+fn raw_literal_frames_lay_out_no_weight_table() {
+    use crate::encoding::{CompressionParameters, LiteralCompressionMode};
+    let data = generate_data(0x11ce, 16 * 1024);
+    let compressor_with = |mode| {
+        let params = CompressionParameters::builder(super::CompressionLevel::Level(-3))
+            .literal_compression(mode)
+            .build()
+            .unwrap();
+        let mut compressor: FrameCompressor =
+            FrameCompressor::new(super::CompressionLevel::Level(-3));
+        compressor.set_parameters(&params);
+        assert!(!compressor.compress_independent_frame(&data).is_empty());
+        compressor
+    };
+    let raw = compressor_with(LiteralCompressionMode::Auto);
+    let coded = compressor_with(LiteralCompressionMode::Enable);
+    assert!(raw.state.literal_compression_disabled);
+    let weight_table = crate::huff0::huff0_encoder::WeightScratch::workspace_bytes();
+    assert!(
+        raw.state.workspace.capacity() + weight_table <= coded.state.workspace.capacity(),
+        "raw literals laid out {} bytes against {} coding them, short of the {weight_table}-byte weight table",
+        raw.state.workspace.capacity(),
+        coded.state.workspace.capacity(),
+    );
+    assert_eq!(raw.state.huff_weights.heap_size(), 0);
+}
+
 #[test]
 fn dictionary_frame_outgrowing_its_window_stays_decodable() {
     // A dictionary inflates `max_window_size` so the primed bytes stay
@@ -5907,15 +6043,6 @@ fn attached_dictionary_frames_of_mixed_pieces_round_trip() {
             );
         }
     }
-}
-
-/// Only a table built from a distribution has one to give back: the
-/// predefined table and a single repeated symbol do not.
-#[test]
-fn only_a_built_previous_table_has_a_distribution() {
-    use super::PreviousFseTable;
-    assert!(PreviousFseTable::Default.distribution().is_none());
-    assert!(PreviousFseTable::Rle(3).distribution().is_none());
 }
 
 /// A dictionary with a level of its own that a fast frame outgrows is loaded

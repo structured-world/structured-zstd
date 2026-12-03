@@ -28,42 +28,42 @@ fn opened_with(leading: usize, trailing: usize) -> Workspace {
     ws
 }
 
-/// Room asked for on fresh pages joins only a layout that lands on fresh pages
-/// without it: a smaller one would grow by it on every frame, and a layout
-/// kept in the allocation it had holds no zeros to hand out. Where it is
-/// given, it is zero bytes.
+/// Back room joins every layout, in the layout's own allocation, so its holder
+/// takes no allocation of its own on any frame. It is given once per layout and
+/// says whether it holds zeros: only a layout allocated anew on fresh pages
+/// does, while a small one on recycled memory or one kept in the allocation it
+/// had holds whatever was there.
 #[test]
-fn fresh_page_room_is_given_only_where_the_layout_is_fresh() {
+fn back_room_joins_every_layout_and_says_whether_it_is_zero() {
     let room = region_bytes::<u64>(16);
-    // Below the fresh-page size: no room, and the layout is not grown by it.
+    // Below the fresh-page size: the room, in the same allocation, not zero.
     let mut ws = Workspace::new();
     ws.begin_layout(0, no_trailing, IngestPlan::Stream);
-    ws.reserve_on_fresh_pages(room);
+    ws.reserve_back_room(room);
     ws.open(4096, usize::MAX);
-    assert_eq!(ws.capacity(), 4096);
-    assert!(ws.fresh_room::<u64>(16).is_none());
-    // A fresh allocation from the fresh-page size up: the room, zeroed. An
-    // application-supplied allocator (no `std`) makes no fresh-page promise,
-    // so there the room is never given.
+    assert_eq!(ws.capacity(), 4096 + room);
+    let (_, zeroed) = ws.back_room::<u64>(16).expect("every layout gives it");
+    assert!(!zeroed);
+    assert!(ws.back_room::<u64>(16).is_none(), "given once per layout");
+    // A fresh allocation from the fresh-page size up: zero bytes. An
+    // application-supplied allocator (no `std`) makes no fresh-page promise.
     let mut ws = Workspace::new();
     ws.begin_layout(0, no_trailing, IngestPlan::Stream);
-    ws.reserve_on_fresh_pages(room);
+    ws.reserve_back_room(room);
     ws.open(FRESH_PAGES_FROM, usize::MAX);
-    if SYSTEM_ALLOCATOR {
-        assert_eq!(ws.capacity(), FRESH_PAGES_FROM + room);
-        let given = ws
-            .fresh_room::<u64>(16)
-            .expect("a fresh layout gives the room");
+    assert_eq!(ws.capacity(), FRESH_PAGES_FROM + room);
+    let (given, zeroed) = ws.back_room::<u64>(16).expect("every layout gives it");
+    assert_eq!(zeroed, SYSTEM_ALLOCATOR);
+    if zeroed {
         assert!(given.as_slice().iter().all(|&value| value == 0));
-    } else {
-        assert_eq!(ws.capacity(), FRESH_PAGES_FROM);
-        assert!(ws.fresh_room::<u64>(16).is_none());
     }
-    // The same layout again stays in that allocation: no zeros to give.
+    // The same layout again stays in that allocation: the room, not zero.
     ws.begin_layout(0, no_trailing, IngestPlan::Stream);
-    ws.reserve_on_fresh_pages(room);
+    ws.reserve_back_room(room);
     ws.open(FRESH_PAGES_FROM, usize::MAX);
-    assert!(ws.fresh_room::<u64>(16).is_none());
+    let (again, zeroed) = ws.back_room::<u64>(16).expect("every layout gives it");
+    assert!(!zeroed);
+    assert_eq!(again.as_ptr(), given.as_ptr(), "the same bytes as before");
 }
 
 // Every region begins on the workspace alignment, from either end.
@@ -693,4 +693,148 @@ fn region_bytes_rounds_to_the_alignment() {
 #[should_panic(expected = "overflows usize")]
 fn region_bytes_refuses_an_overflowing_count() {
     let _ = region_bytes::<u64>(usize::MAX / 4);
+}
+
+// A dictionary committed into an empty history is read where it lies, chunk
+// after contiguous chunk, and survives a layout without being copied: a frame
+// read in place then never copies it.
+#[test]
+fn borrowed_bytes_are_read_in_place_across_layouts() {
+    let dictionary = b"dictionary bytes, committed in two chunks".to_vec();
+    let mut ws = Workspace::new();
+    let mut table: Table<u32> = Table::empty();
+    let mut history = HistoryBuf::new();
+    lay_out_history_and_table(&mut ws, &mut history, 256, &mut table, 16);
+    // SAFETY: `dictionary` outlives every read of `history` below.
+    unsafe {
+        history.extend_borrowed(&dictionary, 0..10);
+        history.extend_borrowed(&dictionary, 10..dictionary.len());
+    }
+    assert_eq!(
+        history.as_ptr(),
+        dictionary.as_ptr(),
+        "borrowed, not copied"
+    );
+    assert_eq!(&history[..], &dictionary[..]);
+
+    lay_out_history_and_table(&mut ws, &mut history, 64, &mut table, 16);
+    assert_eq!(
+        history.as_ptr(),
+        dictionary.as_ptr(),
+        "a layout keeps it borrowed"
+    );
+    assert!(
+        history.capacity() >= dictionary.len(),
+        "with room to copy it in"
+    );
+}
+
+// A dictionary primed in chunks reserves room before each one, as a matcher's
+// fill does; a reservation the room already covers is no write, so the next
+// contiguous chunk is still borrowed and nothing is copied. A reservation the
+// room cannot cover copies the bytes in at once, and writes after either still
+// see every byte.
+#[test]
+fn a_reservation_the_room_covers_keeps_bytes_borrowed() {
+    let dictionary = b"dictionary bytes, primed in two chunks".to_vec();
+    let mut ws = Workspace::new();
+    let mut table: Table<u32> = Table::empty();
+    let mut history = HistoryBuf::new();
+    lay_out_history_and_table(&mut ws, &mut history, 256, &mut table, 16);
+    // SAFETY: `dictionary` outlives every read of `history` below.
+    unsafe { history.extend_borrowed(&dictionary, 0..10) };
+    history.reserve(dictionary.len() - 10);
+    // SAFETY: as above.
+    unsafe { history.extend_borrowed(&dictionary, 10..dictionary.len()) };
+    assert_eq!(
+        history.as_ptr(),
+        dictionary.as_ptr(),
+        "a reservation within the room copied the borrowed bytes"
+    );
+    history.extend_from_slice(b" + input");
+    assert_ne!(history.as_ptr(), dictionary.as_ptr(), "the write copied in");
+    assert_eq!(&history[..dictionary.len()], &dictionary[..]);
+    assert_eq!(&history[dictionary.len()..], b" + input");
+
+    // Past the room, the reservation moves the bytes to a room of their own.
+    let mut short = HistoryBuf::new();
+    // SAFETY: `dictionary` outlives the borrow, which the reservation ends.
+    unsafe { short.extend_borrowed(&dictionary, 0..dictionary.len()) };
+    short.reserve(1 << 12);
+    assert_ne!(short.as_ptr(), dictionary.as_ptr());
+    assert!(short.capacity() >= dictionary.len() + (1 << 12));
+    assert_eq!(&short[..], &dictionary[..]);
+}
+
+// The first write copies borrowed bytes into the room and leaves what they
+// were borrowed from as it was; bytes held stay the same.
+#[test]
+fn a_write_copies_borrowed_bytes_in_first() {
+    let dictionary = b"dictionary".to_vec();
+    let mut ws = Workspace::new();
+    let mut table: Table<u32> = Table::empty();
+    let mut history = HistoryBuf::new();
+    lay_out_history_and_table(&mut ws, &mut history, 256, &mut table, 16);
+    // SAFETY: `dictionary` outlives the borrow, which the append below ends.
+    unsafe { history.extend_borrowed(&dictionary, 0..dictionary.len()) };
+    history.extend_from_slice(b" + input");
+    assert_ne!(history.as_ptr(), dictionary.as_ptr(), "copied in");
+    assert_eq!(&history[..], b"dictionary + input");
+
+    // A write in place copies too, and the source is never written.
+    let mut other = HistoryBuf::new();
+    // SAFETY: `dictionary` outlives the borrow, which the write below ends.
+    unsafe { other.extend_borrowed(&dictionary, 0..dictionary.len()) };
+    other[0] = b'D';
+    assert_eq!(&other[..], b"Dictionary");
+    assert_eq!(&dictionary[..], b"dictionary");
+
+    // Bytes that do not continue the borrow are copied after it.
+    let mut joined = HistoryBuf::new();
+    // SAFETY: both slices outlive the borrow, which the second call ends.
+    unsafe {
+        joined.extend_borrowed(&dictionary, 0..4);
+        joined.extend_borrowed(b"-tail", 0..5);
+    }
+    assert_eq!(&joined[..], b"dict-tail");
+}
+
+// Draining borrowed bytes moves nothing; releasing them copies them in at the
+// same length, since a matcher reads its next position floor off the length.
+#[test]
+fn borrowed_bytes_drain_in_place_and_release_by_copy() {
+    let dictionary = b"0123456789".to_vec();
+    let mut history = HistoryBuf::new();
+    // SAFETY: `dictionary` outlives the borrow, which `release_borrowed` ends.
+    unsafe { history.extend_borrowed(&dictionary, 0..dictionary.len()) };
+    history.drain_front(4);
+    assert_eq!(history.as_ptr(), dictionary[4..].as_ptr());
+    assert_eq!(&history[..], b"456789");
+
+    history.release_borrowed();
+    drop(dictionary);
+    assert_eq!(&history[..], b"456789", "copied in before the source went");
+    history.truncate(0);
+    assert!(history.is_empty());
+}
+
+// A history leaving the workspace copies borrowed bytes into a room of its
+// own: they are borrowed from the context's dictionary, which the matcher does
+// not take along, so they must outlive both the workspace and the dictionary.
+#[test]
+fn borrowed_bytes_leaving_the_workspace_are_copied_out() {
+    let dictionary = b"dictionary".to_vec();
+    let mut ws = Workspace::new();
+    let mut table: Table<u32> = Table::empty();
+    let mut history = HistoryBuf::new();
+    lay_out_history_and_table(&mut ws, &mut history, 256, &mut table, 16);
+    // SAFETY: `dictionary` outlives the borrow, which `leave_workspace` ends.
+    unsafe { history.extend_borrowed(&dictionary, 0..dictionary.len()) };
+    history.leave_workspace();
+    drop(ws);
+    drop(dictionary);
+    assert_eq!(&history[..], b"dictionary");
+    history.push(b'!');
+    assert_eq!(&history[..], b"dictionary!");
+    assert_eq!(history.owned_bytes(), history.capacity());
 }

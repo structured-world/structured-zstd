@@ -200,7 +200,7 @@ mod long_distance;
 #[derive(Clone)]
 enum MatcherStorage {
     /// Upstream zstd `ZSTD_fast` family, for `SearchMethod::Fast`.
-    /// Constructed by [`MatchGeneratorDriver::new`] as the initial variant
+    /// Constructed by [`MatchGeneratorDriver::for_level`] for a Fast level
     /// and re-selected by [`Matcher::reset`] when that search method resolves.
     Simple(FastKernelMatcher),
     /// Upstream zstd `ZSTD_dfast` family — two-table hash chain, for
@@ -256,6 +256,17 @@ impl MatcherStorage {
     fn set_ring_history(&mut self, ring: bool) {
         if let Self::Dfast(m) = self {
             m.set_ring(ring);
+        }
+    }
+
+    /// Copy a dictionary the history holds borrowed into its own room, before
+    /// the dictionary goes away (see [`HistoryBuf::release_borrowed`]).
+    fn release_borrowed_history(&mut self) {
+        match self {
+            Self::Simple(m) => m.release_borrowed_history(),
+            Self::Dfast(m) => m.history.release_borrowed(),
+            Self::Row(m) => m.history.release_borrowed(),
+            Self::HashChain(m) => m.table.history.release_borrowed(),
         }
     }
 
@@ -428,8 +439,7 @@ pub struct MatchGeneratorDriver {
     reset_size_log: Option<u8>,
     /// The resolution of the dictionary frame the last reset prepared, `None`
     /// without a dictionary: how the frame uses its dictionary, read by every
-    /// backend's layout and prime, and the frame's gates, which the encoder
-    /// reads here rather than resolving the frame a second time.
+    /// backend's layout and prime.
     dict_frame: Option<crate::encoding::levels::config::FrameParams>,
     // Hint-resolved matcher shape from the last `reset`: the [`LevelParams`], the
     // active backend's applied Dfast/Row hash-table width (`0` for HC/Fast), the
@@ -447,6 +457,11 @@ pub struct MatchGeneratorDriver {
     /// The last dictionary frame's resolved params, which the next frame of
     /// the same dictionary and source size reuses.
     dict_params: crate::encoding::levels::config::DictParamsMemo,
+    /// `dict_frame` already holds the next dictionary frame's params as the
+    /// encoder resolved them (set by [`Self::set_dict_frame_params`],
+    /// consumed on reset), so the reset keeps them where they are rather
+    /// than resolving the frame again.
+    dict_frame_preset: bool,
     // One-shot borrowed block range `[start, end)` staged by the borrowed
     // Fast frame path (`set_borrowed_block`) for the NEXT
     // `start_matching` / `skip_matching_with_hint`. `Some` routes that
@@ -468,15 +483,22 @@ pub struct MatchGeneratorDriver {
     /// changes; keyed by the [`PrimedKey`] resolved matcher shape so a snapshot
     /// is only restored into a reset that produces the same matcher — see
     /// `restore_primed_dictionary`.
-    primed: Option<(MatcherStorage, usize, PrimedKey)>,
+    ///
+    /// Boxed with `primed_spare`: a backend's state is the largest part of
+    /// the driver, a fresh compressor never holds either, and every move of
+    /// the compressor would copy their room.
+    primed: Option<alloc::boxed::Box<(MatcherStorage, usize, PrimedKey)>>,
     /// The snapshot a dictionary change set aside, kept for its buffers: the
     /// next dictionary's snapshot is captured into them rather than cloned
     /// anew. Dropped with the dictionary when none is attached any more.
-    primed_spare: Option<MatcherStorage>,
+    primed_spare: Option<alloc::boxed::Box<MatcherStorage>>,
     /// Where the tables live when the driver is reset on its own through
     /// [`Matcher::reset`]; inside a compression context they live in the
     /// context's workspace instead and this stays empty.
-    own_workspace: crate::encoding::workspace::Workspace,
+    ///
+    /// Boxed: a driver inside a context never uses it, and inline it was room
+    /// every compressor built for one frame zeroed and moved for nothing.
+    own_workspace: Option<alloc::boxed::Box<crate::encoding::workspace::Workspace>>,
     /// Whether this frame's input, handed over as one slice, is scanned in
     /// place rather than copied into the history. Decided at the reset,
     /// because it decides how large the history is laid out.
@@ -728,11 +750,55 @@ impl MatchGeneratorDriver {
         self.commit_filled(input.len());
     }
 
-    /// `slice_size` sets the chunk a dictionary is primed in.
-    /// `max_slices_in_window` determines the initial window capacity at construction
-    /// time. Effective window sizing is recalculated on every [`reset`](Self::reset)
-    /// from the resolved compression level and optional source-size hint.
+    /// A driver starting as a Fast matcher, whatever level it will run: the
+    /// starting state the tests that drive a matcher by hand are written for.
+    #[cfg(test)]
     pub(crate) fn new(slice_size: usize, max_slices_in_window: usize) -> Self {
+        Self::with_backend(slice_size, max_slices_in_window, None)
+    }
+
+    /// A driver for a compressor that will run `level`. `slice_size` sets the
+    /// chunk a dictionary is primed in; `max_slices_in_window` determines the
+    /// initial window capacity at construction time. Effective window sizing is
+    /// recalculated on every [`reset`](Self::reset) from the resolved
+    /// compression level and optional source-size hint.
+    ///
+    /// The matcher starts as the backend the level resolves to with no source
+    /// size, so the first reset finds it in place instead of dropping a Fast
+    /// matcher to build it, which a compressor built for one frame paid on that
+    /// frame. A source size or dictionary that moves the level to another
+    /// backend switches it there as before.
+    ///
+    /// Inlined so a compressor built around it writes the driver in place:
+    /// out of line it is returned through a temporary and copied in.
+    #[inline(always)]
+    pub(crate) fn for_level(
+        slice_size: usize,
+        max_slices_in_window: usize,
+        level: CompressionLevel,
+    ) -> Self {
+        let params = crate::encoding::levels::config::resolve_level_params(level, None);
+        Self::with_backend(slice_size, max_slices_in_window, Some(&params))
+    }
+
+    /// [`Self::for_level`] with the matcher starting as the backend `params`
+    /// resolve to (Fast for `None`), holding no tables until the first reset
+    /// lays them out.
+    #[inline(always)]
+    fn with_backend(
+        slice_size: usize,
+        max_slices_in_window: usize,
+        params: Option<&LevelParams>,
+    ) -> Self {
+        let backend = params.map_or(super::strategy::BackendTag::Simple, LevelParams::backend);
+        let (strategy_tag, search, parse) = params.map_or(
+            (
+                super::strategy::StrategyTag::Fast,
+                super::strategy::SearchMethod::Fast,
+                super::strategy::ParseMode::Greedy,
+            ),
+            |params| (params.strategy_tag, params.search, params.parse()),
+        );
         // Validate inputs before deriving window_log_init. Three
         // failure modes need explicit guards:
         //
@@ -761,8 +827,8 @@ impl MatchGeneratorDriver {
             .checked_mul(slice_size)
             .expect("MatchGeneratorDriver::new: slice_size * max_slices_in_window overflows usize");
         // Derive an effective window_log for the initial-state matcher.
-        // `MatchGeneratorDriver::new` runs BEFORE any reset, so it has
-        // no LevelParams to consult — we initialise to whatever
+        // The driver is built BEFORE any reset, so it has no source-sized
+        // LevelParams to consult — we initialise to whatever
         // window_log fits the caller's requested max_window_size
         // (round up to the next power of two via `next_power_of_two`'s
         // log). Reset() overwrites all three params from the resolved
@@ -785,15 +851,28 @@ impl MatchGeneratorDriver {
             // here would be thrown away by the first frame's reset (which
             // clamps the window to the input and reallocs at the resolved
             // size). The deferral lets that first reset allocate exactly once.
-            storage: MatcherStorage::Simple(FastKernelMatcher::with_params_deferred(
-                window_log_init,
-                FAST_LEVEL_1_HASH_LOG,
-                FAST_LEVEL_1_MLS,
-                2, // upstream zstd default step_size (targetLength=0 → step=2)
-            )),
-            strategy_tag: super::strategy::StrategyTag::Fast,
-            search: super::strategy::SearchMethod::Fast,
-            parse: super::strategy::ParseMode::Greedy,
+            storage: match backend {
+                super::strategy::BackendTag::Simple => {
+                    MatcherStorage::Simple(FastKernelMatcher::with_params_deferred(
+                        window_log_init,
+                        FAST_LEVEL_1_HASH_LOG,
+                        FAST_LEVEL_1_MLS,
+                        2, // upstream zstd default step_size (targetLength=0 → step=2)
+                    ))
+                }
+                super::strategy::BackendTag::Dfast => {
+                    MatcherStorage::Dfast(DfastMatchGenerator::new(next_pow2))
+                }
+                super::strategy::BackendTag::Row => {
+                    MatcherStorage::Row(RowMatchGenerator::new(next_pow2))
+                }
+                super::strategy::BackendTag::HashChain => {
+                    MatcherStorage::HashChain(HcMatchGenerator::new(next_pow2))
+                }
+            },
+            strategy_tag,
+            search,
+            parse,
             #[cfg(test)]
             config_override: None,
             param_overrides: None,
@@ -813,6 +892,7 @@ impl MatchGeneratorDriver {
             reset_shape: None,
             dict_reach_log: None,
             dict_params: Default::default(),
+            dict_frame_preset: false,
             dictionary_retained_budget: 0,
             source_size_hint: None,
             dictionary_size_hint: None,
@@ -820,7 +900,7 @@ impl MatchGeneratorDriver {
             borrowed_len: 0,
             primed: None,
             primed_spare: None,
-            own_workspace: crate::encoding::workspace::Workspace::new(),
+            own_workspace: None,
             frame_in_place: false,
             #[cfg(feature = "ldm")]
             ldm: None,
@@ -1325,13 +1405,21 @@ impl MatchGeneratorDriver {
         self.dict_frame.as_ref().and_then(|frame| frame.dict_use)
     }
 
-    /// The resolution of the dictionary frame the last reset prepared, `None`
-    /// when it has no dictionary.
+    /// Hand the next reset the dictionary frame's params the encoder has
+    /// resolved for the same level, source size, dictionary and knobs it
+    /// hinted, so the reset takes them instead of resolving them again.
+    /// Written where the reset leaves them, so they are not copied twice;
+    /// nothing reads `dict_frame` between this and that reset. Taken by
+    /// reference and copied once, straight from where the answer is kept: by
+    /// value, the struct crossed a stack temporary on its way in, and a copy
+    /// that reads such a freshly written temporary stalls on store forwarding.
     #[inline]
-    pub(crate) fn dict_frame_params(
-        &self,
-    ) -> Option<&crate::encoding::levels::config::FrameParams> {
-        self.dict_frame.as_ref()
+    pub(crate) fn set_dict_frame_params(
+        &mut self,
+        frame: &crate::encoding::levels::config::FrameParams,
+    ) {
+        self.dict_frame = Some(*frame);
+        self.dict_frame_preset = true;
     }
 
     /// [`Self::dict_attached`] for the frame the last reset prepared.
@@ -1462,14 +1550,12 @@ impl Matcher for MatchGeneratorDriver {
     /// context's to count. The inline struct itself is accounted by the
     /// owner's `size_of`.
     fn heap_size(&self) -> usize {
-        let snapshot = self
-            .primed
-            .as_ref()
-            .map(|(storage, _, _)| storage)
-            .into_iter()
-            .chain(&self.primed_spare)
-            .map(MatcherStorage::heap_size)
-            .sum::<usize>();
+        // The boxed snapshots' own room counts too: it is on the heap.
+        let snapshot = self.primed.as_deref().map_or(0, |primed| {
+            primed.0.heap_size() + core::mem::size_of::<(MatcherStorage, usize, PrimedKey)>()
+        }) + self.primed_spare.as_deref().map_or(0, |spare| {
+            spare.heap_size() + core::mem::size_of::<MatcherStorage>()
+        });
         #[cfg(feature = "ldm")]
         let ldm = self.ldm.as_ref().map_or(0, |p| p.heap_size())
             + self.ldm_store.heap_size()
@@ -1481,7 +1567,15 @@ impl Matcher for MatchGeneratorDriver {
         let produced = self.producer.as_ref().map_or(0, |slot| {
             slot.parse.capacity() * core::mem::size_of::<ExternalSequence>()
         });
-        self.storage.heap_size() + snapshot + self.own_workspace.heap_bytes() + ldm + produced
+        self.storage.heap_size()
+            + snapshot
+            // The box itself is on the heap too.
+            + self.own_workspace.as_deref().map_or(0, |own| {
+                own.heap_bytes() + core::mem::size_of::<crate::encoding::workspace::Workspace>()
+            })
+            + ldm
+            + produced
+            + self.dict_params.heap_size()
     }
 
     fn clear_param_overrides(&mut self) {
@@ -1495,7 +1589,9 @@ impl Matcher for MatchGeneratorDriver {
         // Driven directly, it takes blocks of any size up to the format's, so
         // that is the block its history leaves room for; it carves no block
         // buffers of its own.
-        let mut own = core::mem::take(&mut self.own_workspace);
+        let mut own = self.own_workspace.take().unwrap_or_else(|| {
+            alloc::boxed::Box::new(crate::encoding::workspace::Workspace::new())
+        });
         own.begin_layout(
             crate::common::MAX_BLOCK_SIZE as usize,
             crate::encoding::workspace::no_trailing,
@@ -1503,7 +1599,7 @@ impl Matcher for MatchGeneratorDriver {
         );
         self.reset_in_workspace(level, &mut own);
         own.release_retired();
-        self.own_workspace = own;
+        self.own_workspace = Some(own);
     }
 
     fn reset_in_workspace(
@@ -1534,22 +1630,35 @@ impl Matcher for MatchGeneratorDriver {
         let overrides = self.param_overrides.unwrap_or_default();
         // Every backend attaches, copies or loads the dictionary as this
         // resolution says; the prime that follows reads the same field.
-        self.dict_frame =
-            dict_hint.map(|sizes| self.dict_params.resolve(level, hint, sizes, &overrides));
-        let (params, dict_plan, dict_use, dict_tables) = match self.dict_frame {
-            Some(frame) => (
-                frame.params,
-                frame.row_plan,
-                frame.dict_use,
-                frame.dict_tables,
-            ),
-            None => (
-                crate::encoding::levels::config::resolve_frame_params(level, hint, &overrides),
-                None,
-                None,
-                None,
-            ),
+        let preset = core::mem::take(&mut self.dict_frame_preset);
+        match dict_hint {
+            Some(sizes) if preset => {
+                debug_assert!(
+                    self.dict_frame
+                        == Some(
+                            crate::encoding::levels::config::resolve_level_params_with_dict(
+                                level, hint, sizes, &overrides
+                            )
+                        ),
+                    "the encoder resolved the dictionary frame differently from the matcher"
+                );
+            }
+            Some(sizes) => {
+                self.dict_frame = Some(*self.dict_params.resolve(level, hint, sizes, &overrides));
+            }
+            None => self.dict_frame = None,
+        }
+        // Each read straight from the kept answer: gathered into one tuple
+        // first, the params were copied twice more, the second copy reading the
+        // first while its stores were still in flight.
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut params = match &self.dict_frame {
+            Some(frame) => frame.params,
+            None => crate::encoding::levels::config::resolve_frame_params(level, hint, &overrides),
         };
+        let dict_plan = self.dict_frame.as_ref().and_then(|frame| frame.row_plan);
+        let dict_use = self.dict_frame.as_ref().and_then(|frame| frame.dict_use);
+        let dict_tables = self.dict_frame.as_ref().and_then(|frame| frame.dict_tables);
         // A dictionary loaded into the frame's tables is indexed at the frame's
         // own cParams: there is no separate set of tables sized for it.
         let loaded_into_frame = dict_use == Some(crate::encoding::levels::config::DictUse::Load);
@@ -1560,8 +1669,6 @@ impl Matcher for MatchGeneratorDriver {
         // is loaded, the CDict's otherwise, as the resolution gave them.
         debug_assert_eq!(dict_hint.is_some(), dict_tables.is_some());
         self.dict_reach_log = dict_tables.map(|cd| (cd.hash_log + 3).max(cd.chain_log + 1).min(31));
-        #[cfg_attr(not(test), allow(unused_mut))]
-        let mut params = params;
         // Test-only: apply a parse×search override so the matrix can be
         // exercised without editing `LEVEL_TABLE`. Mutating `params` here
         // (before `next_backend`) flows the override through storage
@@ -1856,7 +1963,7 @@ impl Matcher for MatchGeneratorDriver {
                 // the only case the restore then accepts.
                 let restored_slot_format = self
                     .primed
-                    .as_ref()
+                    .as_deref()
                     .filter(|(_, _, captured)| {
                         restores_primed_snapshot(dict_use, hint)
                             && *captured
@@ -2137,7 +2244,7 @@ impl Matcher for MatchGeneratorDriver {
         // before it joined a context still holds the workspace it used then,
         // which nothing points into any more; on its own the field is empty
         // here, since `reset` has it out for the call.
-        self.own_workspace = crate::encoding::workspace::Workspace::new();
+        self.own_workspace = None;
     }
 
     // Dictionary entry points forward to the `dict_prime` child module, which
@@ -2160,7 +2267,9 @@ impl Matcher for MatchGeneratorDriver {
         // calls `prime_with_dictionary_with` under its frame's tier.
         crate::encoding::fastpath::with_encode_tier!(
             self.tier,
-            K => self.prime_with_dictionary_with::<K>(dict_content, offset_hist, None)
+            // SAFETY: without `borrow` the content is copied, so no lifetime
+            // is asked of it.
+            K => unsafe { self.prime_with_dictionary_with::<K>(dict_content, offset_hist, None, false) }
         )
     }
 
@@ -2730,7 +2839,11 @@ pub(crate) fn collect_level22_sequences(data: &[u8]) -> Vec<(usize, usize, usize
 
 #[cfg(feature = "bench-internals")]
 fn collect_level22_sequences_with_delimiters(data: &[u8]) -> Vec<(usize, usize, usize)> {
-    let mut driver = MatchGeneratorDriver::new(super::cost_model::HC_BLOCKSIZE_MAX, 1);
+    let mut driver = MatchGeneratorDriver::for_level(
+        super::cost_model::HC_BLOCKSIZE_MAX,
+        1,
+        CompressionLevel::Level(22),
+    );
     driver.set_source_size_hint(data.len() as u64);
     driver.reset(CompressionLevel::Level(22));
 

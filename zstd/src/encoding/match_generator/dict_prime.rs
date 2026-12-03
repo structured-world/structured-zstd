@@ -72,11 +72,25 @@ impl MatchGeneratorDriver {
     /// `index` is the prepared dictionary's own tables, when the dictionary
     /// came prepared: a backend whose geometry matches attaches them instead
     /// of building its own, and one that builds publishes what it built.
-    pub(crate) fn prime_with_dictionary_with<K: crate::encoding::fastpath::EncodeTier>(
+    ///
+    /// With `borrow`, the history holds `dict_content` by reference rather
+    /// than by copy until a write copies it in (see
+    /// [`crate::encoding::workspace::HistoryBuf::extend_borrowed`]): a frame read in place never copies
+    /// the dictionary, as upstream reads an attached `CDict` from its own
+    /// buffer.
+    ///
+    /// # Safety
+    ///
+    /// With `borrow`, `dict_content` must stay valid and unchanged until
+    /// [`crate::encoding::Matcher::invalidate_primed_dictionary`] runs or the
+    /// matcher is dropped: the content of the dictionary the encoder holds,
+    /// which lets go of it only after invalidating.
+    pub(crate) unsafe fn prime_with_dictionary_with<K: crate::encoding::fastpath::EncodeTier>(
         &mut self,
         dict_content: &[u8],
         offset_hist: [u32; 3],
         index: Option<&crate::encoding::dict_attach::DictIndex>,
+        borrow: bool,
     ) {
         match self.active_backend() {
             super::super::strategy::BackendTag::Simple => {
@@ -265,7 +279,16 @@ impl MatchGeneratorDriver {
             // does.
             let chunk = &dict_content[start..end];
             self.fill_in_place(chunk.len(), &mut |history| {
-                history.extend_from_slice(chunk);
+                if borrow {
+                    // The whole dictionary goes with the chunk, so the next
+                    // chunk continues the borrow through the same pointer.
+                    // SAFETY: the caller keeps `dict_content` valid and
+                    // unchanged until the dictionary is invalidated, which
+                    // releases the borrowed history.
+                    unsafe { history.extend_borrowed(dict_content, start..end) };
+                } else {
+                    history.extend_from_slice(chunk);
+                }
                 (chunk.len(), false)
             });
             self.commit_filled(chunk.len());
@@ -445,7 +468,7 @@ impl MatchGeneratorDriver {
             fast_attach,
             fast_tagged,
         };
-        let Some((snapshot, budget, captured_key)) = &mut self.primed else {
+        let Some((snapshot, budget, captured_key)) = self.primed.as_deref_mut() else {
             return false;
         };
         if *captured_key != key {
@@ -583,7 +606,7 @@ impl MatchGeneratorDriver {
             hc.table.tables = tables;
             hc.table.chain_off = chain_off;
             hc.table.hash3_off = hash3_off;
-            self.primed = Some((snapshot, self.dictionary_retained_budget, key));
+            self.store_primed(snapshot, key);
         } else {
             // Into the buffers of the snapshot it replaces, or of the one a
             // dictionary change set aside, where the backend copies in place;
@@ -593,8 +616,8 @@ impl MatchGeneratorDriver {
             let replaced = self
                 .primed
                 .take()
-                .map(|(storage, ..)| storage)
-                .or_else(|| self.primed_spare.take());
+                .map(|primed| primed.0)
+                .or_else(|| self.primed_spare.take().map(|spare| *spare));
             let snapshot = match (replaced, &mut self.storage) {
                 (Some(MatcherStorage::Dfast(mut snapshot)), MatcherStorage::Dfast(live)) => {
                     snapshot.restore_snapshot(live);
@@ -609,17 +632,30 @@ impl MatchGeneratorDriver {
                 }
                 (_, live) => live.clone(),
             };
-            self.primed = Some((snapshot, self.dictionary_retained_budget, key));
+            self.store_primed(snapshot, key);
         }
     }
 
+    /// Keep `snapshot` as the dictionary's primed state under `key`.
+    fn store_primed(&mut self, snapshot: MatcherStorage, key: PrimedKey) {
+        self.primed = Some(alloc::boxed::Box::new((
+            snapshot,
+            self.dictionary_retained_budget,
+            key,
+        )));
+    }
+
     pub(super) fn invalidate_primed_dictionary_impl(&mut self) {
+        // The dictionary is going away: the history must not hold its bytes
+        // borrowed past this.
+        self.storage.release_borrowed_history();
         // The snapshot belongs to the dictionary being replaced; its buffers
         // stay for the next one's where the capture copies into them.
-        if let Some((storage, ..)) = self.primed.take() {
+        if let Some(primed) = self.primed.take() {
+            let storage = primed.0;
             self.primed_spare =
                 matches!(storage, MatcherStorage::Dfast(_) | MatcherStorage::Row(_))
-                    .then_some(storage);
+                    .then(|| alloc::boxed::Box::new(storage));
         }
         // Drop the Fast-backend CDict-equivalent table cache too: it is keyed
         // to the dictionary being removed / replaced. Left in place, the next

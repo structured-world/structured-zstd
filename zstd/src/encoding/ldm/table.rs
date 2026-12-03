@@ -248,6 +248,7 @@ impl LdmHashTable {
     /// (Vec bounds-check on `bucket_offsets[hash_id]`); the
     /// `debug_assert!` exists purely to produce an earlier,
     /// clearer error than the bare index-out-of-bounds.
+    #[inline]
     pub(crate) fn insert(&mut self, hash_id: u32, entry: LdmEntry) {
         // Runtime check (not `debug_assert!`): storing offset 0
         // would alias the empty-slot sentinel, so a buggy caller
@@ -317,6 +318,8 @@ impl LdmHashTable {
     /// offset and corrupt the table in release. The producer must
     /// call `ensure_room_for` before the first insert that could
     /// exceed the window.
+    // Always: with `#[inline]` the per-split call stayed out of line.
+    #[inline(always)]
     pub(crate) fn insert_absolute(&mut self, hash_id: u32, abs_pos: usize, checksum: u32) {
         // Use runtime panics (rather than `debug_assert!`) for both
         // preconditions so a contract violation never silently
@@ -362,8 +365,9 @@ impl LdmHashTable {
     /// window). In the common case (`rel <= max_rel`) the call is a single
     /// compare and returns immediately.
     ///
-    /// The producer calls this before every insert so positions
-    /// past 4 GiB rebase transparently. Caller positions remain
+    /// The producer calls this for the highest position it is about to
+    /// insert (a gear-hash batch's end, or the split itself when filling
+    /// from a dictionary) so positions past 4 GiB rebase transparently. Caller positions remain
     /// absolute on both sides of the rebase — `Self::resolve` /
     /// `Self::insert_absolute` handle the relative-coordinate
     /// translation internally. Upstream zstd: `ZSTD_ldm_reduceTable`
