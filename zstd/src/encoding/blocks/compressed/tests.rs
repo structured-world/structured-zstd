@@ -5,7 +5,7 @@ use super::{
     remember_last_used_tables,
 };
 use crate::encoding::frame_compressor::{
-    CompressState, FseTables, LastHuffTable, PreviousFseTable, SharedFseTable,
+    CompressState, DictTable, FseTables, LastHuffTable, PreviousFseTable, SharedFseTable,
 };
 use crate::encoding::strategy::StrategyTag;
 use crate::encoding::workspace::{RegionVec, Workspace, region_bytes};
@@ -1476,11 +1476,12 @@ fn fast_band_strategies_prefer_repeat_fse_table() {
     counts[1] = 6;
     let total = 10;
 
+    let dictionary_table = prev();
+    // SAFETY: the table outlives every slot made from it, all in this test.
+    let lent = unsafe { DictTable::new(&dictionary_table) };
     for (previous, repeats) in [
-        (
-            PreviousFseTable::Dictionary(SharedFseTable::new(prev()), 1),
-            true,
-        ),
+        (PreviousFseTable::Dictionary(lent, Some(1)), true),
+        (PreviousFseTable::Dictionary(lent, None), false),
         (PreviousFseTable::Custom(SharedFseTable::new(prev())), false),
     ] {
         // Every fast-band arm, so an enum-arm regression in the implementation
@@ -1514,14 +1515,12 @@ fn fast_band_strategies_prefer_repeat_fse_table() {
 /// see whether it steps into it.
 #[test]
 fn a_dictionary_table_with_a_gap_repeats_only_for_a_block_that_avoids_it() {
-    use crate::encoding::frame_compressor::SharedFseTable;
     use crate::encoding::strategy::StrategyTag;
     // States for codes 0 and 2, none for code 1.
     // Covered through code 0, the last before the gap.
-    let previous = PreviousFseTable::Dictionary(
-        SharedFseTable::new(build_table_from_symbol_counts(&[8, 0, 1], 9, false)),
-        0,
-    );
+    let table = build_table_from_symbol_counts(&[8, 0, 1], 9, false);
+    // SAFETY: the table outlives the slot, both in this test.
+    let previous = PreviousFseTable::Dictionary(unsafe { DictTable::new(&table) }, Some(0));
     let fse_tables = FseTables::new();
     for (code_one, repeats) in [(0usize, true), (3, false)] {
         let mut counts: SequenceHistogram = [0; SEQUENCE_CODE_SLOTS];
@@ -2138,17 +2137,12 @@ fn sequence_code_counts_are_exact_in_either_counting_path() {
 /// (zstd_compress.c:4444). Its literal- and match-length tables stay valid.
 #[test]
 fn a_dictionary_offset_table_is_valid_for_the_first_block_only() {
-    use crate::encoding::frame_compressor::SharedFseTable;
-    let table = || build_table_from_symbol_counts(&[1, 1], 5, false);
+    let table = build_table_from_symbol_counts(&[1, 1], 5, false);
+    // SAFETY: the table outlives the slots, all in this test.
+    let lent = unsafe { DictTable::new(&table) };
     let mut tables = FseTables::new();
-    tables.ll_previous = Some(PreviousFseTable::Dictionary(
-        SharedFseTable::new(table()),
-        1,
-    ));
-    tables.of_previous = Some(PreviousFseTable::Dictionary(
-        SharedFseTable::new(table()),
-        1,
-    ));
+    tables.ll_previous = Some(PreviousFseTable::Dictionary(lent, Some(1)));
+    tables.of_previous = Some(PreviousFseTable::Dictionary(lent, Some(1)));
     tables.end_block();
     assert!(
         tables

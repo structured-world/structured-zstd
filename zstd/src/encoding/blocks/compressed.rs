@@ -3122,9 +3122,9 @@ fn into_last_used_table(mode: FseTableMode<'_>) -> LastUsedTable {
 /// The slot already holding a handle wins: that one is the buffer the block
 /// just built into, and it is the fresher of the two.
 fn park_displaced_handle(displaced: Option<PreviousFseTable>, next: &mut Option<SharedFseTable>) {
+    // A dictionary's table is lent, not owned, so it is no buffer to keep.
     if next.is_none()
-        && let Some(PreviousFseTable::Custom(handle) | PreviousFseTable::Dictionary(handle, _)) =
-            displaced
+        && let Some(PreviousFseTable::Custom(handle)) = displaced
     {
         *next = Some(handle);
     }
@@ -3154,9 +3154,7 @@ fn commit_last_used_table(
             // build fills it rather than a blank being made here for a block
             // that may not need one.
             let outgoing = match previous.take() {
-                Some(PreviousFseTable::Custom(old) | PreviousFseTable::Dictionary(old, _)) => {
-                    Some(old)
-                }
+                Some(PreviousFseTable::Custom(old)) => Some(old),
                 _ => None,
             };
             let built = core::mem::replace(next, outgoing)

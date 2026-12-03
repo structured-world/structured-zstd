@@ -608,33 +608,67 @@ impl FrameTuning {
     }
 }
 
+/// The entropy tables a prepared dictionary seeds each frame with (upstream's
+/// `cdict->cBlockState`). They live in the dictionary's shared allocation
+/// and are lent to a frame as [`DictTable`]s, never copied or counted.
 #[derive(Clone, Default)]
 pub(crate) struct CachedDictionaryEntropy {
-    pub(crate) huff: Option<SharedHuffmanTable>,
+    pub(crate) huff: Option<crate::huff0::huff0_encoder::HuffmanTable>,
     /// Whether `huff` codes every byte value: upstream's `HUF_repeat_valid`.
     pub(crate) huff_valid: bool,
-    pub(crate) ll_previous: Option<PreviousFseTable>,
-    pub(crate) ml_previous: Option<PreviousFseTable>,
-    pub(crate) of_previous: Option<PreviousFseTable>,
+    pub(crate) ll_previous: Option<DictionaryFseSeed>,
+    pub(crate) ml_previous: Option<DictionaryFseSeed>,
+    pub(crate) of_previous: Option<DictionaryFseSeed>,
+}
+
+/// One sequence stream's table of a prepared dictionary.
+#[derive(Clone)]
+pub(crate) struct DictionaryFseSeed {
+    table: alloc::boxed::Box<FSETable>,
+    /// The code up to which the table gives every code a state (upstream's
+    /// `FSE_repeat_valid`), `None` when it misses one.
+    covered: Option<u8>,
+}
+
+impl DictionaryFseSeed {
+    pub(crate) fn table(&self) -> &FSETable {
+        &self.table
+    }
+
+    /// The previous-table slot of a frame this dictionary seeds.
+    ///
+    /// # Safety
+    /// As [`DictTable::new`]: the slot is emptied before the dictionary
+    /// holding this seed is dropped or detached.
+    unsafe fn previous(&self) -> PreviousFseTable {
+        // SAFETY: the caller's contract; the box does not move with `self`.
+        PreviousFseTable::Dictionary(unsafe { DictTable::new(&*self.table) }, self.covered)
+    }
 }
 
 impl CachedDictionaryEntropy {
     /// Heap bytes the cached dictionary entropy holds: the literals Huffman
-    /// table plus any custom LL/ML/OF FSE tables (the `Arc`-boxed `FSETable`
-    /// payload and its flat state array). `Default` / `Rle` variants own no heap.
+    /// table's buffers (the table itself sits in the dictionary's shared
+    /// allocation, counted with it), and each FSE table's box and its buffers.
     pub(crate) fn heap_size(&self) -> usize {
-        let mut total = self.huff.as_ref().map_or(0, |h| {
-            core::mem::size_of::<crate::huff0::huff0_encoder::HuffmanTable>() + h.heap_size()
-        });
-        for prev in [&self.ll_previous, &self.ml_previous, &self.of_previous] {
-            if let Some(PreviousFseTable::Custom(table) | PreviousFseTable::Dictionary(table, _)) =
-                prev
-            {
-                total +=
-                    core::mem::size_of::<crate::fse::fse_encoder::FSETable>() + table.heap_size();
-            }
+        let mut total = self
+            .huff
+            .as_ref()
+            .map_or(0, crate::huff0::huff0_encoder::HuffmanTable::heap_size);
+        for seed in [&self.ll_previous, &self.ml_previous, &self.of_previous]
+            .into_iter()
+            .flatten()
+        {
+            total += core::mem::size_of::<FSETable>() + seed.table.heap_size();
         }
         total
+    }
+
+    /// The literal-length, match-length and offset tables, for the matcher's
+    /// price model.
+    pub(crate) fn fse_tables(&self) -> [Option<&FSETable>; 3] {
+        [&self.ll_previous, &self.ml_previous, &self.of_previous]
+            .map(|seed| seed.as_ref().map(DictionaryFseSeed::table))
     }
 
     /// Derive the encoder-side entropy tables a dictionary seeds for the first
@@ -654,15 +688,12 @@ impl CachedDictionaryEntropy {
         const MAX_ML: u32 = 52;
         const MAX_OFF: u32 = 31;
         let previous = |table: Option<crate::fse::fse_encoder::FSETable>, max_symbol: u32| {
-            table.map(|table| {
-                let valid = (0..=max_symbol).all(|s| table.symbol_probability(s as u8) != 0);
-                let table = SharedFseTable::new(table);
-                if valid {
-                    // `max_symbol` is at most `MaxML` (52).
-                    PreviousFseTable::Dictionary(table, max_symbol as u8)
-                } else {
-                    PreviousFseTable::Custom(table)
-                }
+            table.map(|table| DictionaryFseSeed {
+                // `max_symbol` is at most `MaxML` (52).
+                covered: (0..=max_symbol)
+                    .all(|s| table.symbol_probability(s as u8) != 0)
+                    .then_some(max_symbol as u8),
+                table: alloc::boxed::Box::new(table),
             })
         };
         // `dictContentSize + 128 KiB` reaches past `u32` only beyond any
@@ -676,7 +707,7 @@ impl CachedDictionaryEntropy {
             huff_valid: huff
                 .as_ref()
                 .is_some_and(crate::huff0::huff0_encoder::HuffmanTable::codes_every_byte),
-            huff: huff.map(SharedHuffmanTable::new),
+            huff,
             ll_previous: previous(dictionary.fse.literal_lengths.to_encoder_table(), MAX_LL),
             ml_previous: previous(dictionary.fse.match_lengths.to_encoder_table(), MAX_ML),
             of_previous: previous(dictionary.fse.offsets.to_encoder_table(), offcode_max),
@@ -684,35 +715,61 @@ impl CachedDictionaryEntropy {
     }
 }
 
-/// Shared owner for a custom "previous" FSE encoder table. `Arc` on
-/// atomic-pointer targets, `Rc` otherwise (keeps `no_std` no-atomics
-/// builds compiling, single-thread there anyway), mirroring
-/// `decoding::dictionary::SharedDictionary`. Cloning the cached
-/// dictionary entropy into the per-frame state is then a refcount bump,
-/// not a full `FSETable` copy — the upstream zstd references `cdict->cBlockState`
-/// instead of rebuilding it per frame.
+/// Shared owner for a "previous" FSE encoder table a block built: the block
+/// splitter's probes read it through clones of the slot. `Arc` on
+/// atomic-pointer targets, `Rc` otherwise (keeps `no_std` no-atomics builds
+/// compiling, single-thread there anyway), mirroring
+/// `decoding::dictionary::SharedDictionary`.
 #[cfg(target_has_atomic = "ptr")]
 pub(crate) type SharedFseTable = alloc::sync::Arc<FSETable>;
 #[cfg(not(target_has_atomic = "ptr"))]
 pub(crate) type SharedFseTable = alloc::rc::Rc<FSETable>;
 
-/// Shared owner of a dictionary's literals Huffman table, as
-/// [`SharedFseTable`] is of its FSE tables: a frame the dictionary seeds holds
-/// the dictionary's own table rather than a copy of it.
-#[cfg(target_has_atomic = "ptr")]
-pub(crate) type SharedHuffmanTable = alloc::sync::Arc<crate::huff0::huff0_encoder::HuffmanTable>;
-#[cfg(not(target_has_atomic = "ptr"))]
-pub(crate) type SharedHuffmanTable = alloc::rc::Rc<crate::huff0::huff0_encoder::HuffmanTable>;
+/// An entropy table of the attached dictionary, lent to the frame by address,
+/// so no reference count is taken and dropped per frame. A dictionary shared
+/// by compressors on several threads would otherwise move that count's cache
+/// line between their cores every frame.
+///
+/// The table lives in the dictionary's shared allocation (or a box it owns),
+/// which does not move while the dictionary exists. A slot holding one is
+/// reset whenever the compressor's dictionary is replaced or removed
+/// ([`CompressState::forget_dictionary_tables`]), which a frame in progress
+/// refuses, and every frame seeds its slots before a block reads them, so the
+/// table is read only while the dictionary that owns it is attached.
+pub(crate) struct DictTable<T>(core::ptr::NonNull<T>);
+
+impl<T> Clone for DictTable<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for DictTable<T> {}
+
+impl<T> DictTable<T> {
+    /// # Safety
+    /// `table` stays live and unmoved for as long as this handle, or a copy
+    /// of it, can be read.
+    pub(crate) unsafe fn new(table: &T) -> Self {
+        Self(core::ptr::NonNull::from(table))
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self) -> &T {
+        // SAFETY: `new`'s contract.
+        unsafe { self.0.as_ref() }
+    }
+}
 
 /// The literals Huffman table the next block may repeat.
 #[derive(Default)]
 pub(crate) enum LastHuffTable {
     #[default]
     Empty,
-    /// The attached dictionary's table, shared with the dictionary, that no
-    /// block of this frame has replaced: upstream reads the CDict's entropy in
-    /// place rather than copying it into each frame.
-    Dictionary(SharedHuffmanTable),
+    /// The attached dictionary's table, that no block of this frame has
+    /// replaced: upstream reads the CDict's entropy in place rather than
+    /// building its own for each frame.
+    Dictionary(DictTable<crate::huff0::huff0_encoder::HuffmanTable>),
     /// A table a block built.
     Built(crate::huff0::huff0_encoder::HuffmanTable),
 }
@@ -722,7 +779,7 @@ impl LastHuffTable {
     pub(crate) fn get(&self) -> Option<&crate::huff0::huff0_encoder::HuffmanTable> {
         match self {
             Self::Empty => None,
-            Self::Dictionary(table) => Some(table),
+            Self::Dictionary(table) => Some(table.get()),
             Self::Built(table) => Some(table),
         }
     }
@@ -757,17 +814,17 @@ pub(crate) enum PreviousFseTable {
     // Default tables are immutable and already stored alongside the state, so
     // repeating them only needs a lightweight marker instead of cloning FSETable.
     Default,
-    // Shared handle: cloning (per-frame dictionary entropy seed) is a refcount
-    // bump. The table is only ever read or REPLACED wholesale (a block that
-    // builds a new table swaps in a fresh `SharedFseTable`), never mutated in
-    // place, so sharing is sound.
+    // A table a block built. Shared handle: the block splitter's probes clone
+    // the slot. The table is only ever read or REPLACED wholesale (a block
+    // that builds a new table swaps in a fresh `SharedFseTable`), never
+    // mutated in place, so sharing is sound.
     Custom(SharedFseTable),
-    /// A dictionary's table that covers every symbol its stream can carry, up
-    /// to and including the code it carries: upstream's `FSE_repeat_valid`,
+    /// The attached dictionary's table, lent by address. With the code up to
+    /// which it gives every code a state, it is upstream's `FSE_repeat_valid`,
     /// which a fast-band block repeats without pricing it. It stays valid
     /// while blocks repeat it; the offset table only for the frame's first
     /// block ([`FseTables::end_block`]).
-    Dictionary(SharedFseTable, u8),
+    Dictionary(DictTable<FSETable>, Option<u8>),
     Rle(u8),
 }
 
@@ -775,7 +832,8 @@ impl PreviousFseTable {
     pub(crate) fn as_table<'a>(&'a self, default: &'a FSETable) -> Option<&'a FSETable> {
         match self {
             Self::Default => Some(default),
-            Self::Custom(table) | Self::Dictionary(table, _) => Some(table),
+            Self::Custom(table) => Some(table),
+            Self::Dictionary(table, _) => Some(table.get()),
             Self::Rle(_) => None,
         }
     }
@@ -784,42 +842,10 @@ impl PreviousFseTable {
     /// for a table a block may not repeat without pricing it.
     pub(crate) fn covered_through(&self) -> Option<u8> {
         match self {
-            Self::Dictionary(_, covered) => Some(*covered),
+            Self::Dictionary(_, covered) => *covered,
             _ => None,
         }
     }
-
-    /// The table itself when it is a distribution of its own, not the
-    /// predefined one or a single symbol.
-    pub(crate) fn distribution(&self) -> Option<&FSETable> {
-        match self {
-            Self::Custom(table) | Self::Dictionary(table, _) => Some(table),
-            Self::Default | Self::Rle(_) => None,
-        }
-    }
-}
-
-/// Put a dictionary's `seed` in an axis's previous-table `slot` for a new
-/// frame. A slot still holding the seed's own table, as the last frame of the
-/// same dictionary leaves it unless a block replaced it, keeps its handle and
-/// takes only the seed's form back (the offset table turns custom after the
-/// first block): the handle is re-borrowed, with no reference count touched.
-fn seed_previous_table(slot: &mut Option<PreviousFseTable>, seed: &Option<PreviousFseTable>) {
-    use PreviousFseTable::{Custom, Dictionary};
-    if let (Some(Custom(held) | Dictionary(held, _)), Some(Custom(source) | Dictionary(source, _))) =
-        (slot.as_ref(), seed.as_ref())
-        && SharedFseTable::ptr_eq(held, source)
-    {
-        let covered = seed.as_ref().and_then(PreviousFseTable::covered_through);
-        if let Some(Custom(handle) | Dictionary(handle, _)) = slot.take() {
-            *slot = Some(match covered {
-                Some(covered) => Dictionary(handle, covered),
-                None => Custom(handle),
-            });
-        }
-        return;
-    }
-    slot.clone_from(seed);
 }
 
 pub(crate) struct FseTables {
@@ -864,10 +890,36 @@ impl FseTables {
     /// reach can outgrow the codes it was checked for (upstream
     /// `ZSTD_compressBlock_internal`, zstd_compress.c:4444).
     pub(crate) fn end_block(&mut self) {
-        self.of_previous = match self.of_previous.take() {
-            Some(PreviousFseTable::Dictionary(table, _)) => Some(PreviousFseTable::Custom(table)),
-            other => other,
-        };
+        if let Some(PreviousFseTable::Dictionary(_, covered)) = &mut self.of_previous {
+            *covered = None;
+        }
+    }
+
+    /// Seed the three previous-table slots for a new frame: the dictionary's
+    /// tables, lent by address, or nothing.
+    ///
+    /// # Safety
+    /// As [`DictTable::new`] for `dictionary`'s tables: [`Self::forget_dictionary`]
+    /// runs before the dictionary holding them is dropped or detached.
+    pub(crate) unsafe fn seed_frame(&mut self, dictionary: Option<&CachedDictionaryEntropy>) {
+        // SAFETY: the caller's contract.
+        let seed = |table: Option<&DictionaryFseSeed>| table.map(|t| unsafe { t.previous() });
+        self.ll_previous = seed(dictionary.and_then(|cache| cache.ll_previous.as_ref()));
+        self.ml_previous = seed(dictionary.and_then(|cache| cache.ml_previous.as_ref()));
+        self.of_previous = seed(dictionary.and_then(|cache| cache.of_previous.as_ref()));
+    }
+
+    /// Empty every previous-table slot holding a dictionary's table.
+    pub(crate) fn forget_dictionary(&mut self) {
+        for previous in [
+            &mut self.ll_previous,
+            &mut self.ml_previous,
+            &mut self.of_previous,
+        ] {
+            if matches!(previous, Some(PreviousFseTable::Dictionary(..))) {
+                *previous = None;
+            }
+        }
     }
 
     /// Keep the frame's tables as buffers before the next frame overwrites
@@ -877,27 +929,25 @@ impl FseTables {
     /// seed, or with nothing — and dropping the table that was there costs a
     /// reused compressor an eleven-kilobyte allocation per axis on the next
     /// frame that builds one. The slot the axis builds into is exactly where
-    /// it belongs. Only an unshared table is worth keeping: one still held by
-    /// the dictionary entropy cache cannot be built into anyway.
+    /// it belongs. Only an unshared built table is worth keeping; a
+    /// dictionary's table is lent, not owned.
     pub(crate) fn park_previous_before_frame(&mut self) {
         for (previous, next) in [
             (&mut self.ll_previous, &mut self.ll_next),
             (&mut self.ml_previous, &mut self.ml_next),
             (&mut self.of_previous, &mut self.of_next),
         ] {
-            // Decided before taking: a handle the cache still holds stays
-            // where it is rather than being pulled out and dropped.
+            // Decided before taking: a handle still shared stays where it is
+            // rather than being pulled out and dropped.
             let worth_keeping = matches!(
                 previous.as_ref(),
                 Some(PreviousFseTable::Custom(handle))
                     if SharedFseTable::strong_count(handle) == 1
             );
-            // An occupied slot is not the same as a usable one. A frame that
-            // settled on a predefined table parks the dictionary cache's handle
-            // here, and a shared handle cannot be built into — so leaving it
-            // there while the uniquely owned table is dropped costs the
-            // allocation this exists to avoid, on the first custom build of
-            // every frame.
+            // An occupied slot is not the same as a usable one: a shared
+            // handle cannot be built into, so leaving it there while the
+            // uniquely owned table is dropped costs the allocation this exists
+            // to avoid, on the first custom build of every frame.
             let next_is_a_buffer = next
                 .as_ref()
                 .is_some_and(|handle| SharedFseTable::strong_count(handle) == 1);
@@ -914,9 +964,8 @@ impl FseTables {
     ///
     /// Both slots of an axis count: the previous table is what the next block
     /// reads, the next slot is the buffer it builds into, and each lives as
-    /// long as the compressor. A handle shared with the dictionary entropy
-    /// cache is left out, because that cache reports its own tables and the
-    /// caller would otherwise be told about the same allocation twice.
+    /// long as the compressor. A dictionary's table is lent by address and
+    /// reported by the dictionary.
     pub(crate) fn heap_size(&self) -> usize {
         // The table AND the reference counts in front of it: a shared handle is
         // one allocation holding both, and reporting only the payload
@@ -925,23 +974,15 @@ impl FseTables {
         let per_table = core::mem::size_of::<FSETable>() + shared_table_overhead();
         let mut total = 0;
         for previous in [&self.ll_previous, &self.ml_previous, &self.of_previous] {
-            if let Some(PreviousFseTable::Custom(handle)) = previous
-                && SharedFseTable::strong_count(handle) == 1
-            {
+            if let Some(PreviousFseTable::Custom(_)) = previous {
                 total += per_table;
             }
         }
-        for next in [&self.ll_next, &self.ml_next, &self.of_next] {
-            // Same ownership test as the previous slots, and for the same
-            // reason: a dictionary-seeded axis that settles on a predefined
-            // table parks the CACHE's handle here, and that cache reports the
-            // table itself.
-            if let Some(handle) = next
-                && SharedFseTable::strong_count(handle) == 1
-            {
-                total += per_table;
-            }
-        }
+        total += [&self.ll_next, &self.ml_next, &self.of_next]
+            .into_iter()
+            .flatten()
+            .count()
+            * per_table;
         // Where there is neither a pointer atomic nor `critical-section` to
         // guard a process-wide cache, each default table is an owned box built
         // per compressor, so it is this struct's allocation to report. With the
@@ -1737,6 +1778,7 @@ impl<M: Matcher> CompressState<M> {
     /// the block buffers of blocks up to `block_target` bytes (capped by the
     /// frame's window). `ingest` is how the frame's input reaches the matcher,
     /// which sizes its history. [`Self::finish_layout`] completes the layout.
+    /// The frame's literal gate (`literal_compression_disabled`) is set first.
     pub(crate) fn reset_for_frame(
         &mut self,
         level: CompressionLevel,
@@ -1752,7 +1794,12 @@ impl<M: Matcher> CompressState<M> {
         };
         self.workspace
             .begin_layout(block_target, trailing_for, ingest);
-        if ingest != crate::encoding::workspace::IngestPlan::Raw {
+        // Only a frame that codes its literals builds a Huffman table, whose
+        // weight description needs the room; `literal_compression_disabled` is
+        // already this frame's.
+        if ingest != crate::encoding::workspace::IngestPlan::Raw
+            && !self.literal_compression_disabled
+        {
             self.workspace
                 .reserve_back_room(crate::huff0::huff0_encoder::WeightScratch::workspace_bytes());
         }
@@ -1825,17 +1872,43 @@ impl<M: Matcher> CompressState<M> {
         self.set_last_huff_table(LastHuffTable::Built(table));
     }
 
-    /// Seeds the frame with the attached dictionary's table, shared rather
-    /// than copied. The same dictionary's table already in place is kept.
-    #[inline]
-    pub(crate) fn seed_dictionary_huff_table(&mut self, table: &SharedHuffmanTable, valid: bool) {
-        if !matches!(
-            &self.last_huff_table,
-            LastHuffTable::Dictionary(held) if SharedHuffmanTable::ptr_eq(held, table)
-        ) {
-            self.set_last_huff_table(LastHuffTable::Dictionary(SharedHuffmanTable::clone(table)));
+    /// Seeds the frame's entropy from the attached dictionary (upstream
+    /// `cdict->cBlockState`), its tables lent by address, or clears it to the
+    /// defaults when the frame uses none.
+    ///
+    /// # Safety
+    /// As [`DictTable::new`] for `dictionary`'s tables:
+    /// [`Self::forget_dictionary_tables`] runs before the dictionary holding
+    /// them is dropped or detached.
+    pub(crate) unsafe fn seed_frame_entropy(
+        &mut self,
+        dictionary: Option<&CachedDictionaryEntropy>,
+    ) {
+        match dictionary.and_then(|cache| cache.huff.as_ref().map(|t| (t, cache.huff_valid))) {
+            Some((table, valid)) => {
+                // SAFETY: the caller's contract.
+                let table = unsafe { DictTable::new(table) };
+                self.set_last_huff_table(LastHuffTable::Dictionary(table));
+                self.huf_repeat_valid = valid;
+            }
+            None => self.clear_huff_table(),
         }
-        self.huf_repeat_valid = valid;
+        // Whatever the last frame ended on is about to be replaced. Keep it as
+        // this frame's build buffer rather than dropping it, or a reused
+        // compressor that emits one custom-table block per frame allocates a
+        // table per axis every frame.
+        self.fse_tables.park_previous_before_frame();
+        // SAFETY: the caller's contract.
+        unsafe { self.fse_tables.seed_frame(dictionary) };
+    }
+
+    /// Drops every table of the attached dictionary the state holds, for a
+    /// dictionary being replaced or removed ([`DictTable`]).
+    pub(crate) fn forget_dictionary_tables(&mut self) {
+        if matches!(self.last_huff_table, LastHuffTable::Dictionary(_)) {
+            self.clear_huff_table();
+        }
+        self.fse_tables.forget_dictionary();
     }
 
     #[inline]
@@ -3140,12 +3213,7 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         } else {
             ingest
         };
-        self.state
-            .reset_for_frame(self.compression_level, block_target, ingest);
-        let block_capacity = self.block_capacity();
-        self.state.finish_layout(block_capacity);
-        self.state.offset_hist = [1, 4, 8];
-        // Sync `state.strategy_tag` to the level resolved at this reset so
+        // Sync `state.strategy_tag` to the level the matcher's reset resolves so
         // the literal-compression gates (`min_literals_to_compress` /
         // `min_gain` in `encoding::blocks::compressed`) see the correct
         // strategy for the next frame. Frame-by-frame level changes go
@@ -3190,6 +3258,13 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
             ),
             self.tuning.literal_compression,
         );
+        // After the literal gate: a frame whose literals go out raw lays out
+        // no room for a Huffman weight description.
+        self.state
+            .reset_for_frame(self.compression_level, block_target, ingest);
+        let block_capacity = self.block_capacity();
+        self.state.finish_layout(block_capacity);
+        self.state.offset_hist = [1, 4, 8];
         let cached_entropy = if use_dictionary_state {
             attached(&self.dictionary).map(|dict| &dict.inner.entropy)
         } else {
@@ -3207,36 +3282,12 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
                 initial_size_hint,
             );
         }
-        match cached_entropy.and_then(|cache| cache.huff.as_ref().map(|t| (t, cache.huff_valid))) {
-            Some((table, valid)) => self.state.seed_dictionary_huff_table(table, valid),
-            None => self.state.clear_huff_table(),
-        }
-        // Whatever the last frame ended on is about to be replaced. Keep it as
-        // this frame's build buffer rather than dropping it, or a reused
-        // compressor that emits one custom-table block per frame allocates a
-        // table per axis every frame.
-        self.state.fse_tables.park_previous_before_frame();
-        // `clone_from` keeps frame-to-frame seeding cheap for reused compressors by
-        // reusing existing allocations where possible instead of reallocating every frame.
-        if let Some(cache) = cached_entropy {
-            let tables = &mut self.state.fse_tables;
-            seed_previous_table(&mut tables.ll_previous, &cache.ll_previous);
-            seed_previous_table(&mut tables.ml_previous, &cache.ml_previous);
-            seed_previous_table(&mut tables.of_previous, &cache.of_previous);
-        } else {
-            self.state.fse_tables.ll_previous = None;
-            self.state.fse_tables.ml_previous = None;
-            self.state.fse_tables.of_previous = None;
-        }
-        let ll_entropy = cached_entropy
-            .and_then(|cache| cache.ll_previous.as_ref())
-            .and_then(PreviousFseTable::distribution);
-        let ml_entropy = cached_entropy
-            .and_then(|cache| cache.ml_previous.as_ref())
-            .and_then(PreviousFseTable::distribution);
-        let of_entropy = cached_entropy
-            .and_then(|cache| cache.of_previous.as_ref())
-            .and_then(PreviousFseTable::distribution);
+        // SAFETY: the tables live in the attached dictionary, and every path
+        // that drops or replaces it (`clear_dictionary`, `attach_dictionary`)
+        // forgets them first; dropping the compressor reads none of them.
+        unsafe { self.state.seed_frame_entropy(cached_entropy) };
+        let [ll_entropy, ml_entropy, of_entropy] =
+            cached_entropy.map_or([None; 3], CachedDictionaryEntropy::fse_tables);
         self.state.matcher.seed_dictionary_entropy(
             self.state.last_huff_table.get(),
             ll_entropy,
@@ -3936,8 +3987,8 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         // being removed and must not be restored against a different (or no)
         // dictionary on the next frame.
         self.state.matcher.invalidate_primed_dictionary();
-        // Let go of the removed dictionary's shared table.
-        self.state.clear_huff_table();
+        // The removed dictionary's tables are lent to the state by address.
+        self.state.forget_dictionary_tables();
         self.dictionary.take()
     }
 
@@ -3965,8 +4016,8 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
         // dictionary; drop it so the first frame with the new dictionary
         // re-primes (and re-captures) instead of restoring stale tables.
         self.state.matcher.invalidate_primed_dictionary();
-        // The Huffman table in place was seeded from the old dictionary.
-        self.state.clear_huff_table();
+        // The tables in place were lent by the old dictionary.
+        self.state.forget_dictionary_tables();
         if !prepared.is_used_for_compression() {
             return Ok(self.dictionary.take());
         }

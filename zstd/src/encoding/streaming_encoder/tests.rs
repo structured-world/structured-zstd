@@ -1892,6 +1892,47 @@ fn clearing_the_stream_dictionary_gives_back_what_it_allocated() {
     );
 }
 
+/// A frame borrows the dictionary's entropy tables by address, so replacing
+/// or removing the dictionary between frames must leave no slot of the
+/// context reading them.
+#[test]
+fn a_replaced_or_removed_stream_dictionary_leaves_no_table_lent() {
+    use crate::encoding::frame_compressor::{LastHuffTable, PreviousFseTable};
+    let content = include_bytes!("../../../dict_tests/dictionary").to_vec();
+    let payload = include_bytes!("../../../dict_tests/files/auditd.service");
+    let lends = |context: &CompressionContext| {
+        let tables = &context.state.fse_tables;
+        matches!(context.state.last_huff_table, LastHuffTable::Dictionary(_))
+            || [
+                &tables.ll_previous,
+                &tables.ml_previous,
+                &tables.of_previous,
+            ]
+            .into_iter()
+            .any(|slot| matches!(slot, Some(PreviousFseTable::Dictionary(..))))
+    };
+    let mut context = CompressionContext::new(CompressionLevel::Level(1));
+    for replace in [true, false] {
+        context.set_dictionary_from_bytes(&content).unwrap();
+        context.write(&mut Vec::new(), payload).unwrap();
+        context.finish_frame(&mut Vec::new()).unwrap();
+        assert!(
+            lends(&context),
+            "precondition: the frame borrowed the tables"
+        );
+        if replace {
+            let other = EncoderDictionary::from_serialized_or_raw_content(&payload[..512]).unwrap();
+            context.set_encoder_dictionary(other).unwrap();
+        } else {
+            context.set_dictionary_from_bytes(&[]).unwrap();
+        }
+        assert!(
+            !lends(&context),
+            "a table of the dictionary that went is still lent (replace: {replace})"
+        );
+    }
+}
+
 /// The streaming setter is the same upstream entry point as the one-shot one
 /// (`ZSTD_CCtx_loadDictionary` on a streaming context), which loads in
 /// `ZSTD_dct_auto` mode: bytes without `ZSTD_MAGIC_DICTIONARY` are raw content.

@@ -119,6 +119,16 @@ const MAX_STEP_SIZE: usize = 1 << 20;
 /// no-match step half as often as the plain fast scan.
 const K_STEP_INCR_DICT: usize = 1 << SEARCH_STRENGTH;
 
+/// How far past the last position it may store the borrowed-dictionary scan
+/// carries its slot-coordinate cursor and step threshold: the cursor passes
+/// the limit by one step, at most `MAX_STEP_SIZE` plus one ramp per
+/// `K_STEP_INCR_DICT` bytes of a block, and the threshold sits at most one
+/// ramp interval past the cursor. Where `usize` is 32 bits the positions a
+/// window may take stop this far short of its top.
+pub(crate) const SLOT_SCAN_OVERRUN: usize = MAX_STEP_SIZE
+    + crate::common::MAX_BLOCK_SIZE as usize / K_STEP_INCR_DICT
+    + 2 * K_STEP_INCR_DICT;
+
 /// Upstream zstd `HASH_READ_SIZE`. The forward-progress invariant is that the
 /// hash read at `ip0` MUST stay inside `[base, iend)`, so the
 /// `ilimit = iend - HASH_READ_SIZE` cap is applied to the loop
@@ -1868,8 +1878,8 @@ fn compress_block_fast_dict_borrowed_impl<
     // the hot loop — a mismatched hash_log would hash with `main_table` then
     // index past `dict_table`, and `step_size < 2` would stall the scan.
     assert!(
-        step_size >= 2,
-        "borrowed dict kernel requires step_size >= 2 (got {step_size})",
+        (2..=MAX_STEP_SIZE).contains(&step_size),
+        "borrowed dict kernel requires step_size in 2..={MAX_STEP_SIZE} (got {step_size})",
     );
     assert_eq!(MLS, main_table.mls());
     assert_eq!(MLS, dict_table.mls());
@@ -1942,6 +1952,16 @@ fn compress_block_fast_dict_borrowed_impl<
     // slot's address is read, and it lands inside the input.
     let slot_base = inp_base.wrapping_sub(input_index as usize);
     let iidx = input_index as usize;
+    // The window was accepted with room for the scan's overrun past its last
+    // position (`set_borrowed_window`), so neither the cursor nor the step
+    // threshold below can wrap.
+    debug_assert!(
+        ilimit
+            .checked_add(iidx)
+            .and_then(|end| end.checked_add(SLOT_SCAN_OVERRUN))
+            .is_some(),
+        "a borrowed scan up to slot {ilimit} + {iidx} leaves no room for its overrun"
+    );
     let dict_slots = dict_table.dict_slots();
 
     // Inner-loop result: literals end (input offset), raw match offset, match

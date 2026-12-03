@@ -396,6 +396,10 @@ pub(crate) struct SequenceStateTables {
     /// Written only up to each stream's table size, the only part read.
     next: [[MaybeUninit<u16>; MAX_FSE_TABLE_SIZE]; 3],
     table_size: [usize; 3],
+    /// Debug builds only: how many transforms each stream wrote, which
+    /// `next_state` holds every code against before reading one.
+    #[cfg(debug_assertions)]
+    written: [usize; 3],
 }
 
 impl SequenceStateTables {
@@ -463,6 +467,14 @@ impl SequenceStateTables {
         let symbols = symbols
             .clamp(1, SEQUENCE_CODE_SYMBOLS)
             .next_multiple_of(PER_CHUNK);
+        // SAFETY: `stream < 3`, inside the counts.
+        #[cfg(debug_assertions)]
+        unsafe {
+            (&raw mut (*view).written)
+                .cast::<usize>()
+                .add(stream)
+                .write(symbols);
+        }
         // SAFETY: the caller's contract puts both rows inside the storage.
         let (tt, next) = unsafe {
             (
@@ -534,6 +546,12 @@ impl SequenceStateTables {
     /// [`FSETable::next_state`].
     #[inline(always)]
     pub(crate) fn next_state<const S: usize>(&self, symbol: u8, idx: usize) -> State {
+        #[cfg(debug_assertions)]
+        assert!(
+            (symbol as usize) < self.written[S],
+            "code {symbol} is past the {} transforms stream {S} wrote",
+            self.written[S]
+        );
         // SAFETY: the stream's codes are below the `symbols` it was built
         // for, whose transforms `init` wrote.
         let tt =

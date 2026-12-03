@@ -25,12 +25,22 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(src.len())
         .max(1);
+    // An empty input is still one (empty) frame per iteration.
+    let frames: Vec<&[u8]> = if src.is_empty() {
+        vec![&src[..]]
+    } else {
+        src.chunks(chunk).collect()
+    };
     let mut out = Vec::new();
     for _ in 0..iters {
-        for frame in src.chunks(chunk) {
+        for frame in &frames {
             cctx.compress_independent_frame_into(frame, &mut out);
         }
     }
     print!("{}", branch_profile::report());
-    eprintln!("frames {iters} last frame {} bytes", out.len());
+    eprintln!(
+        "iterations {iters} frames {} last frame {} bytes",
+        u64::from(iters) * frames.len() as u64,
+        out.len()
+    );
 }

@@ -934,16 +934,23 @@ impl FastKernelMatcher {
         // the table starts over, and past what a tagged slot holds at all the
         // frame runs untagged.
         let tagged = self.hash_table.is_tagged();
+        // The borrowed-dictionary scan carries its cursor up to
+        // `SLOT_SCAN_OVERRUN` past the last position it stores; where `usize`
+        // is 32 bits, that has to stay inside it too.
         let slot_limit = if tagged {
             TAGGED_POSITION_LIMIT as u64
         } else {
             u64::from(u32::MAX)
-        };
-        // A copied dictionary sits in front of the input in the positions the
-        // scan stores, and is already in the table: the driver scans such a
-        // frame in place only when the two together fit a tagged slot, in a
-        // table that starts at bias 0, so this never clears it.
-        let joined_len = buffer.len() as u64 + self.loaded_dict_end as u64;
+        }
+        .min(usize::MAX as u64 - super::fast_kernel::kernel::SLOT_SCAN_OVERRUN as u64);
+        // A dictionary sits in front of the input in the positions the scan
+        // stores: a copied one (`loaded_dict_end`), or an attached one's
+        // region, which the borrowed-dictionary scan adds to every input
+        // position. A copied one is already in the table: the driver scans
+        // such a frame in place only when the two together fit a tagged slot,
+        // in a table that starts at bias 0, so this never clears it.
+        let joined_len =
+            buffer.len() as u64 + self.loaded_dict_end.max(self.dict.region_len()) as u64;
         debug_assert!(
             self.loaded_dict_end == 0
                 || joined_len + u64::from(self.hash_table.bias()) <= slot_limit,

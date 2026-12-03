@@ -15,7 +15,7 @@ use crate::encoding::levels::compress_block_encoded;
 use crate::encoding::{
     CompressionLevel, EncoderDictionary, MatchGeneratorDriver, Matcher, block_header::BlockHeader,
     frame_compressor::CompressState, frame_compressor::FrameTuning, frame_compressor::FseTables,
-    frame_compressor::PreviousFseTable, frame_header::FrameHeader,
+    frame_header::FrameHeader,
 };
 use crate::io::{Error, ErrorKind, Write};
 
@@ -647,6 +647,8 @@ impl<M: Matcher> CompressionContext<M> {
             // What the match finder kept of it across frames (its primed
             // snapshot, the copy left resident) goes with it, entropy included.
             self.state.matcher.invalidate_primed_dictionary();
+            // Its tables are lent to the state by address.
+            self.state.forget_dictionary_tables();
             self.dictionary = None;
             return Ok(());
         }
@@ -683,6 +685,8 @@ impl<M: Matcher> CompressionContext<M> {
         // The match finder's primed snapshot and resident copy belong to the
         // dictionary being replaced; the next frame primes the new one.
         self.state.matcher.invalidate_primed_dictionary();
+        // The tables in place were lent by the dictionary being replaced.
+        self.state.forget_dictionary_tables();
         // One under 8 bytes is attached as none; see
         // `EncoderDictionary::is_used_for_compression`.
         self.dictionary = dict.is_used_for_compression().then_some(dict);
@@ -1137,12 +1141,8 @@ impl<M: Matcher> CompressionContext<M> {
         } else {
             crate::encoding::workspace::IngestPlan::Stream
         };
-        self.state
-            .reset_for_frame(self.compression_level, block_target, ingest);
-        let block_capacity = self.block_capacity();
-        self.state.finish_layout(block_capacity);
         // Sync `state.strategy_tag` / `state.pre_split` to the strategy the
-        // matcher's reset resolved (size- and dictionary-adaptive; a public
+        // matcher's reset resolves (size- and dictionary-adaptive; a public
         // strategy override wins) so the literal-compression gates, the block
         // pre-splitter and the dictionary load below agree with the parse.
         // Mirrors `FrameCompressor::compress` and keeps both entry points
@@ -1166,6 +1166,12 @@ impl<M: Matcher> CompressionContext<M> {
                 ),
                 self.tuning.literal_compression,
             );
+        // After the literal gate: a frame whose literals go out raw lays out
+        // no room for a Huffman weight description.
+        self.state
+            .reset_for_frame(self.compression_level, block_target, ingest);
+        let block_capacity = self.block_capacity();
+        self.state.finish_layout(block_capacity);
         // Seed the repeat-offset history from the dictionary (upstream zstd
         // `ZSTD_compress_insertDictionary`), or the default rep codes
         // otherwise, and load the dictionary into the match finder: primed,
@@ -1185,46 +1191,24 @@ impl<M: Matcher> CompressionContext<M> {
         }
         // Seed the first block's entropy from the dictionary's encoder tables
         // (upstream zstd `cdict->cBlockState`), or clear to defaults.
-        if use_dictionary_state && let Some(dict) = self.dictionary.as_ref() {
-            let cache = &dict.inner.entropy;
-            match &cache.huff {
-                Some(table) => self
-                    .state
-                    .seed_dictionary_huff_table(table, cache.huff_valid),
-                None => self.state.clear_huff_table(),
-            }
-            self.state
-                .fse_tables
-                .ll_previous
-                .clone_from(&cache.ll_previous);
-            self.state
-                .fse_tables
-                .ml_previous
-                .clone_from(&cache.ml_previous);
-            self.state
-                .fse_tables
-                .of_previous
-                .clone_from(&cache.of_previous);
+        let cache = self
+            .dictionary
+            .as_ref()
+            .filter(|_| use_dictionary_state)
+            .map(|dict| &dict.inner.entropy);
+        // SAFETY: the tables live in the attached dictionary, and both paths
+        // that drop or replace it (`set_dictionary_from_bytes`,
+        // `set_encoder_dictionary`) forget them first; dropping the encoder
+        // reads none of them.
+        unsafe { self.state.seed_frame_entropy(cache) };
+        if let Some(cache) = cache {
+            let [ll, ml, of] = cache.fse_tables();
             self.state.matcher.seed_dictionary_entropy(
                 self.state.last_huff_table.get(),
-                cache
-                    .ll_previous
-                    .as_ref()
-                    .and_then(PreviousFseTable::distribution),
-                cache
-                    .ml_previous
-                    .as_ref()
-                    .and_then(PreviousFseTable::distribution),
-                cache
-                    .of_previous
-                    .as_ref()
-                    .and_then(PreviousFseTable::distribution),
+                ll,
+                ml,
+                of,
             );
-        } else {
-            self.state.clear_huff_table();
-            self.state.fse_tables.ll_previous = None;
-            self.state.fse_tables.ml_previous = None;
-            self.state.fse_tables.of_previous = None;
         }
         self.savings = 0;
         self.emitted = 0;
