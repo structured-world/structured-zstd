@@ -65,8 +65,8 @@ use super::fast_kernel::kernel::compress_block_fast;
 use super::fast_kernel::kernel::{DICT_TAG_BITS, DICT_TAG_MASK};
 
 /// Upstream zstd `ZSTD_defaultCParameters[level=1][srcSize > 256 KiB][Fast]`
-/// constants. Kept for `MatchGeneratorDriver::new`'s initial-state
-/// matcher (which runs BEFORE any `reset` from a resolved
+/// constants. Kept for a driver's initial-state Fast matcher (which runs
+/// BEFORE any `reset` from a resolved
 /// `LevelParams`). Production calls thread per-level values
 /// (`fast_hash_log`, `fast_mls`, `fast_step_size`) through
 /// `LevelParams` instead.

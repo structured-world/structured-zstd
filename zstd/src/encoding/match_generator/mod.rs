@@ -200,7 +200,7 @@ mod long_distance;
 #[derive(Clone)]
 enum MatcherStorage {
     /// Upstream zstd `ZSTD_fast` family, for `SearchMethod::Fast`.
-    /// Constructed by [`MatchGeneratorDriver::new`] as the initial variant
+    /// Constructed by [`MatchGeneratorDriver::for_level`] for a Fast level
     /// and re-selected by [`Matcher::reset`] when that search method resolves.
     Simple(FastKernelMatcher),
     /// Upstream zstd `ZSTD_dfast` family — two-table hash chain, for
@@ -827,8 +827,8 @@ impl MatchGeneratorDriver {
             .checked_mul(slice_size)
             .expect("MatchGeneratorDriver::new: slice_size * max_slices_in_window overflows usize");
         // Derive an effective window_log for the initial-state matcher.
-        // `MatchGeneratorDriver::new` runs BEFORE any reset, so it has
-        // no LevelParams to consult — we initialise to whatever
+        // The driver is built BEFORE any reset, so it has no source-sized
+        // LevelParams to consult — we initialise to whatever
         // window_log fits the caller's requested max_window_size
         // (round up to the next power of two via `next_power_of_two`'s
         // log). Reset() overwrites all three params from the resolved
