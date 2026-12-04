@@ -114,7 +114,12 @@ macro_rules! gather_body {
         let src = block.as_ptr();
         let src_len = block.len();
         let mut written = 0usize;
-        let mut pos = 0usize;
+        // In 64 bits, so that adding a match length (a `u32`) cannot wrap on
+        // a 32-bit target before the next run's room test sees it: a position
+        // past the block fails that test and panics in the exact arm, so `pos`
+        // never exceeds the block by more than one run and one match.
+        let mut pos = 0u64;
+        let src_end = src_len as u64;
         // A run's length is a `u32`, but the tail is a matcher's unchecked sum;
         // bounding it by the block keeps the single-compare room test below
         // from wrapping. Once per block.
@@ -125,42 +130,52 @@ macro_rules! gather_body {
         macro_rules! copy_run {
             ($len:expr) => {{
                 let len = $len;
-                // SAFETY (both arms): `written <= pos`, and `out` is writable
-                // for `src_len` bytes (`gather_into`'s contract). The chunked arm reads and writes at most
+                // SAFETY (both arms): `out` is writable for `src_len` bytes
+                // (`gather_into`'s contract) and `written + len <= pos + len`,
+                // which each arm bounds by the block before forming a pointer.
+                // The chunked arm reads and writes at most
                 // `max($chunk, len + $chunk - 1) <= len + WILDCOPY_SLACK` bytes
                 // from `pos` / `written` (`$chunk <= WILDCOPY_SLACK`), inside the
                 // block by its guard; the exact arm, `len <= src_len - pos`.
                 unsafe {
-                    let s = src.add(pos);
-                    let d = out.add(written);
                     // One compare in 64 bits, where no operand can overflow
-                    // (a run is a `u32`, `pos` and the tail are bounded by the
-                    // block), rather than a room test and a length test.
-                    if pos as u64 + len as u64 + WILDCOPY_SLACK as u64 <= src_len as u64 {
-                        // Upstream's shape (`ZSTD_wildcopy`): one chunk
-                        // unconditionally, which is the whole run for most of
-                        // them, and a loop only for the rest of a longer one.
-                        // The first chunk is a constant-length copy, a single
-                        // load and store, so an empty run costs less to copy
-                        // than to test for.
-                        if len < LITERAL_INLINE_COPY_MAX {
-                            $wild(s, d, $chunk);
-                            if len > $chunk {
+                    // (a run is a `u32`, the tail is bounded by the block and
+                    // `pos` by the block plus one run and one match), rather
+                    // than a room test and a length test.
+                    if pos + len as u64 + WILDCOPY_SLACK as u64 <= src_end {
+                        let s = src.add(pos as usize);
+                        let d = out.add(written);
+                        // Upstream's shape (`ZSTD_storeSeq` + `ZSTD_wildcopy`):
+                        // one chunk unconditionally, which is the whole run for
+                        // most of them, and a single test for the rest of a
+                        // longer one. The first chunk is a constant-length copy,
+                        // a single load and store, so an empty run costs less to
+                        // copy than to test for.
+                        $wild(s, d, $chunk);
+                        if len > $chunk {
+                            if len < LITERAL_INLINE_COPY_MAX {
                                 $wild(
                                     s.add($chunk),
                                     d.add($chunk),
                                     (len - $chunk).next_multiple_of($chunk),
                                 );
+                            } else {
+                                core::ptr::copy_nonoverlapping(
+                                    s.add($chunk),
+                                    d.add($chunk),
+                                    len - $chunk,
+                                );
                             }
-                        } else {
-                            core::ptr::copy_nonoverlapping(s, d, len);
                         }
                     } else {
-                        // `pos <= src_len` holds on every iteration.
+                        // The match lengths are not checked one by one; a
+                        // position past the block is caught here.
                         assert!(
-                            len <= src_len - pos,
+                            pos <= src_end && len as u64 <= src_end - pos,
                             "sequences reach past the block they describe"
                         );
+                        let s = src.add(pos as usize);
+                        let d = out.add(written);
                         if len <= 32 {
                             if len != 0 {
                                 simd_copy::copy_exact_small(s, d, len);
@@ -178,20 +193,24 @@ macro_rules! gather_body {
         for seq in $sequences {
             let ll = seq.ll as usize;
             copy_run!(ll);
-            pos += ll;
-            // The next run is read at `pos`, so the match is held to the block
-            // as the literals are; `pos <= src_len` holds on every iteration.
-            let ml = seq.ml as usize;
-            assert!(
-                ml <= src_len - pos,
+            pos += ll as u64;
+            // The next run's room test holds the match to the block, as the
+            // final cover check does for the last one.
+            debug_assert!(
+                pos + u64::from(seq.ml) <= src_end,
                 "sequences reach past the block they describe"
             );
-            pos += ml;
+            pos += u64::from(seq.ml);
         }
         copy_run!($tail);
         // Once per block, in every build: a custom matcher that stops short
-        // would leave the block's end out of the frame.
-        assert_eq!(pos + $tail, src_len, "sequences must cover the block");
+        // would leave the block's end out of the frame, and one that overruns
+        // in its last match is caught here.
+        assert_eq!(
+            pos + $tail as u64,
+            src_end,
+            "sequences must cover the block"
+        );
         written
     }};
 }
