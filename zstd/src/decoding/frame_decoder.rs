@@ -4857,7 +4857,19 @@ impl FrameDecoder {
     ) -> Result<(), FrameDecoderError> {
         let len = output.len();
         let cap = output.capacity();
-        output.resize(cap, 0);
+        // Zero only what the frames can fill, plus the copy slack, rather
+        // than the whole spare capacity: a reused vector of 128 KiB cost a
+        // 128 KiB memset per 64-byte frame. The bound walks block headers
+        // only; on malformed input it fails and the whole capacity is offered,
+        // so `decode_all` reports the error as before.
+        let room = match crate::decoding::decompressed_bound(input) {
+            Ok(bound) => usize::try_from(bound)
+                .ok()
+                .and_then(|bound| bound.checked_add(crate::WILDCOPY_OVERLENGTH))
+                .map_or(cap - len, |needed| needed.min(cap - len)),
+            Err(_) => cap - len,
+        };
+        output.resize(len + room, 0);
         match self.decode_all(input, &mut output[len..]) {
             Ok(bytes_written) => {
                 let new_len = core::cmp::min(len + bytes_written, cap); // Sanitizes `bytes_written`.
