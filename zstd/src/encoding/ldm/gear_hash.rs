@@ -236,22 +236,33 @@ pub(crate) fn feed(state: &mut GearHashState, data: &[u8], splits: &mut [usize])
             }
         }};
     }
-    // Four bytes a round, upstream zstd `zstd_ldm.c:118-123`; a chunk's length
-    // is known, so its loads carry no bounds check, and the loop's only
-    // counter is the chunk pointer, as upstream's is its index.
-    let base = data.as_ptr() as usize;
-    let (quads, rest) = data.as_chunks::<4>();
-    for quad in quads {
-        let at = quad.as_ptr() as usize - base;
-        step!(quad[0], at);
-        step!(quad[1], at + 1);
-        step!(quad[2], at + 2);
-        step!(quad[3], at + 3);
+    // Eight bytes a round with one counter: the byte index addresses the
+    // loads and is the split position. Each byte is two loads, a `lea` and a
+    // fused test-branch, so the loop is bound by issue width, and the
+    // counter's increment and compare are spread over eight bytes rather
+    // than upstream's four (`zstd_ldm.c:118-123`).
+    let ptr = data.as_ptr();
+    let octets_end = data.len() & !7;
+    let mut n = 0usize;
+    while n < octets_end {
+        // SAFETY: `n + 7 < octets_end <= data.len()`.
+        unsafe {
+            step!(*ptr.add(n), n);
+            step!(*ptr.add(n + 1), n + 1);
+            step!(*ptr.add(n + 2), n + 2);
+            step!(*ptr.add(n + 3), n + 3);
+            step!(*ptr.add(n + 4), n + 4);
+            step!(*ptr.add(n + 5), n + 5);
+            step!(*ptr.add(n + 6), n + 6);
+            step!(*ptr.add(n + 7), n + 7);
+        }
+        n += 8;
     }
-    // The remaining 0..3 bytes, upstream zstd `zstd_ldm.c:124-126`.
-    let tail_at = data.len() - rest.len();
-    for (i, &byte) in rest.iter().enumerate() {
-        step!(byte, tail_at + i);
+    // The remaining 0..7 bytes, upstream zstd `zstd_ldm.c:124-126`.
+    while n < data.len() {
+        // SAFETY: `n < data.len()`.
+        step!(unsafe { *ptr.add(n) }, n);
+        n += 1;
     }
     state.rolling = hash;
     (data.len(), num_splits)

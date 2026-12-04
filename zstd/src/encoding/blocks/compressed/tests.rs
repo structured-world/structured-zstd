@@ -5,7 +5,7 @@ use super::{
     remember_last_used_tables,
 };
 use crate::encoding::frame_compressor::{
-    CompressState, FseTables, PreviousFseTable, SharedFseTable,
+    CompressState, DictTable, FseTables, LastHuffTable, PreviousFseTable, SharedFseTable,
 };
 use crate::encoding::strategy::StrategyTag;
 use crate::encoding::workspace::{RegionVec, Workspace, region_bytes};
@@ -446,10 +446,10 @@ fn estimator_literals_section_mirrors_emit_for_short_inputs() {
                 matcher: EntropyOnlyMatcher,
                 sequence_capture: None,
                 copy_kernel: crate::encoding::fastpath::select_kernel(),
-                last_huff_table: seed_table.clone(),
+                last_huff_table: seed_table
+                    .clone()
+                    .map_or(LastHuffTable::Empty, LastHuffTable::Built),
                 huf_repeat_valid: false,
-                huff_is_dictionary_seed: false,
-                huff_table_spare: None,
                 huff_weights: Default::default(),
                 seen_content: Default::default(),
                 fse_tables: FseTables::new(),
@@ -467,10 +467,8 @@ fn estimator_literals_section_mirrors_emit_for_short_inputs() {
                 matcher: EntropyOnlyMatcher,
                 sequence_capture: None,
                 copy_kernel: crate::encoding::fastpath::select_kernel(),
-                last_huff_table: seed_table,
+                last_huff_table: seed_table.map_or(LastHuffTable::Empty, LastHuffTable::Built),
                 huf_repeat_valid: false,
-                huff_is_dictionary_seed: false,
-                huff_table_spare: None,
                 huff_weights: Default::default(),
                 seen_content: Default::default(),
                 fse_tables: FseTables::new(),
@@ -550,10 +548,12 @@ fn the_preferred_repeat_costs_what_the_emitter_writes() {
                 matcher: EntropyOnlyMatcher,
                 sequence_capture: None,
                 copy_kernel: crate::encoding::fastpath::select_kernel(),
-                last_huff_table: seeded.then(|| seed.clone()),
+                last_huff_table: if seeded {
+                    LastHuffTable::Built(seed.clone())
+                } else {
+                    LastHuffTable::Empty
+                },
                 huf_repeat_valid: valid,
-                huff_is_dictionary_seed: false,
-                huff_table_spare: None,
                 huff_weights: Default::default(),
                 seen_content: Default::default(),
                 fse_tables: FseTables::new(),
@@ -608,10 +608,8 @@ fn a_table_not_worth_its_description_costs_a_raw_section() {
         matcher: EntropyOnlyMatcher,
         sequence_capture: None,
         copy_kernel: crate::encoding::fastpath::select_kernel(),
-        last_huff_table: None,
+        last_huff_table: LastHuffTable::Empty,
         huf_repeat_valid: false,
-        huff_is_dictionary_seed: false,
-        huff_table_spare: None,
         huff_weights: Default::default(),
         seen_content: Default::default(),
         fse_tables: FseTables::new(),
@@ -697,10 +695,8 @@ fn a_section_refused_from_its_code_lengths_is_one_the_table_leaves_raw() {
                         matcher: EntropyOnlyMatcher,
                         sequence_capture: None,
                         copy_kernel: crate::encoding::fastpath::select_kernel(),
-                        last_huff_table: None,
+                        last_huff_table: LastHuffTable::Empty,
                         huf_repeat_valid: false,
-                        huff_is_dictionary_seed: false,
-                        huff_table_spare: None,
                         huff_weights: Default::default(),
                         seen_content: Default::default(),
                         fse_tables: FseTables::new(),
@@ -915,10 +911,8 @@ fn a_section_with_flat_ends_costs_what_the_emitter_writes_for_it() {
         matcher: EntropyOnlyMatcher,
         sequence_capture: None,
         copy_kernel: crate::encoding::fastpath::select_kernel(),
-        last_huff_table: None,
+        last_huff_table: LastHuffTable::Empty,
         huf_repeat_valid: false,
-        huff_is_dictionary_seed: false,
-        huff_table_spare: None,
         huff_weights: Default::default(),
         seen_content: Default::default(),
         fse_tables: FseTables::new(),
@@ -964,8 +958,8 @@ fn a_section_with_flat_ends_costs_what_the_emitter_writes_for_it() {
         literals.len(),
     );
     // The shortcut clears any carried table on both sides.
-    assert!(est_state.last_huff_table.is_none());
-    assert!(emit_state.last_huff_table.is_none());
+    assert!(!est_state.last_huff_table.is_some());
+    assert!(!emit_state.last_huff_table.is_some());
 }
 
 #[test]
@@ -985,10 +979,8 @@ fn retained_heap_size_counts_the_block_buffers() {
         matcher: super::EntropyOnlyMatcher,
         sequence_capture: None,
         copy_kernel: crate::encoding::fastpath::select_kernel(),
-        last_huff_table: None,
+        last_huff_table: LastHuffTable::Empty,
         huf_repeat_valid: false,
-        huff_is_dictionary_seed: false,
-        huff_table_spare: None,
         huff_weights: Default::default(),
         seen_content: Default::default(),
         fse_tables: FseTables::new(),
@@ -1044,10 +1036,10 @@ fn discarded_block_keeps_the_entry_tables() {
         matcher: super::EntropyOnlyMatcher,
         sequence_capture: None,
         copy_kernel: crate::encoding::fastpath::select_kernel(),
-        last_huff_table: Some(huff0_encoder::HuffmanTable::build_from_data(b"aaaabbc")),
+        last_huff_table: LastHuffTable::Built(huff0_encoder::HuffmanTable::build_from_data(
+            b"aaaabbc",
+        )),
         huf_repeat_valid: false,
-        huff_is_dictionary_seed: false,
-        huff_table_spare: None,
         huff_weights: Default::default(),
         seen_content: Default::default(),
         fse_tables: FseTables::new(),
@@ -1065,15 +1057,12 @@ fn discarded_block_keeps_the_entry_tables() {
     state.fse_tables.ll_previous = Some(PreviousFseTable::Custom(entry_fse[0].clone()));
     state.fse_tables.ml_previous = Some(PreviousFseTable::Custom(entry_fse[1].clone()));
     state.fse_tables.of_previous = Some(PreviousFseTable::Custom(entry_fse[2].clone()));
-    let entry_codes = state
-        .last_huff_table
-        .as_ref()
-        .unwrap()
-        .packed_codes()
-        .to_vec();
+    let entry_codes = state.last_huff_table.get().unwrap().packed_codes().to_vec();
     let built = huff0_encoder::HuffmanTable::build_from_data(b"xyzzzzzzzzzz");
     let built_codes = built.packed_codes().to_vec();
     assert_ne!(entry_codes, built_codes);
+    let built_heap = built.heap_size();
+    let weights_before = state.huff_weights.heap_size();
     super::discard_block_tables(
         &mut state,
         super::BlockTables {
@@ -1086,12 +1075,12 @@ fn discarded_block_keeps_the_entry_tables() {
         },
     );
     assert_eq!(
-        state.last_huff_table.as_ref().unwrap().packed_codes()[..],
+        state.last_huff_table.get().unwrap().packed_codes()[..],
         entry_codes
     );
-    assert_eq!(
-        state.huff_table_spare.as_ref().unwrap().packed_codes()[..],
-        built_codes
+    assert!(
+        state.huff_weights.heap_size() >= weights_before + built_heap,
+        "the discarded block's table was dropped rather than kept for the next build",
     );
     let previous = [
         &state.fse_tables.ll_previous,
@@ -1219,10 +1208,8 @@ fn estimator_and_emitter_agree_on_a_block_with_sequences() {
             matcher: EntropyOnlyMatcher,
             sequence_capture: None,
             copy_kernel: crate::encoding::fastpath::select_kernel(),
-            last_huff_table: None,
+            last_huff_table: LastHuffTable::Empty,
             huf_repeat_valid: false,
-            huff_is_dictionary_seed: false,
-            huff_table_spare: None,
             huff_weights: Default::default(),
             seen_content: Default::default(),
             fse_tables: FseTables::new(),
@@ -1287,10 +1274,8 @@ fn raw_partition_fallback_restores_repeat_offset_history() {
         matcher: super::EntropyOnlyMatcher,
         sequence_capture: None,
         copy_kernel: crate::encoding::fastpath::select_kernel(),
-        last_huff_table: None,
+        last_huff_table: LastHuffTable::Empty,
         huf_repeat_valid: false,
-        huff_is_dictionary_seed: false,
-        huff_table_spare: None,
         huff_weights: Default::default(),
         seen_content: Default::default(),
         fse_tables: FseTables::new(),
@@ -1491,11 +1476,12 @@ fn fast_band_strategies_prefer_repeat_fse_table() {
     counts[1] = 6;
     let total = 10;
 
+    let dictionary_table = prev();
+    // SAFETY: the table outlives every slot made from it, all in this test.
+    let lent = unsafe { DictTable::new(&dictionary_table) };
     for (previous, repeats) in [
-        (
-            PreviousFseTable::Dictionary(SharedFseTable::new(prev()), 1),
-            true,
-        ),
+        (PreviousFseTable::Dictionary(lent, Some(1)), true),
+        (PreviousFseTable::Dictionary(lent, None), false),
         (PreviousFseTable::Custom(SharedFseTable::new(prev())), false),
     ] {
         // Every fast-band arm, so an enum-arm regression in the implementation
@@ -1529,19 +1515,17 @@ fn fast_band_strategies_prefer_repeat_fse_table() {
 /// see whether it steps into it.
 #[test]
 fn a_dictionary_table_with_a_gap_repeats_only_for_a_block_that_avoids_it() {
-    use crate::encoding::frame_compressor::SharedFseTable;
     use crate::encoding::strategy::StrategyTag;
     // States for codes 0 and 2, none for code 1.
     // Covered through code 0, the last before the gap.
-    let previous = PreviousFseTable::Dictionary(
-        SharedFseTable::new(build_table_from_symbol_counts(&[8, 0, 1], 9, false)),
-        0,
-    );
+    let table = build_table_from_symbol_counts(&[8, 0, 1], 9, false);
+    // SAFETY: the table outlives the slot, both in this test.
+    let previous = PreviousFseTable::Dictionary(unsafe { DictTable::new(&table) }, Some(0));
     let fse_tables = FseTables::new();
     for (code_one, repeats) in [(0usize, true), (3, false)] {
         let mut counts: SequenceHistogram = [0; SEQUENCE_CODE_SLOTS];
         counts[0] = 4;
-        counts[1] = code_one;
+        counts[1] = code_one as u32;
         counts[2] = 6;
         let total = 10 + code_one;
         let mut slot = None;
@@ -1939,10 +1923,8 @@ fn every_tier_writes_the_block_the_scalar_tier_writes() {
             matcher: EntropyOnlyMatcher,
             sequence_capture: None,
             copy_kernel: kernel,
-            last_huff_table: None,
+            last_huff_table: LastHuffTable::Empty,
             huf_repeat_valid: false,
-            huff_is_dictionary_seed: false,
-            huff_table_spare: None,
             huff_weights: Default::default(),
             seen_content: Default::default(),
             fse_tables: FseTables::new(),
@@ -1991,6 +1973,21 @@ fn choose_table_without_previous_does_not_unwrap_none() {
         &mut slot,
     );
     assert!(matches!(mode, FseTableMode::Encoded(_)));
+}
+
+/// An encoded table with no state for a counted code cannot price the section
+/// by its transitions, so the section is priced by the counts' entropy plus
+/// the table header, not as free.
+#[test]
+fn an_encoded_table_missing_a_counted_code_is_priced_by_entropy() {
+    use super::{SEQUENCE_CODE_SLOTS, entropy_cost, fse_section_bits_for_mode};
+    let table = build_table_from_symbol_counts(&[1, 1], 5, false);
+    let mut counts = [0u32; SEQUENCE_CODE_SLOTS];
+    counts[0] = 3;
+    counts[2] = 5;
+    let bits = fse_section_bits_for_mode(&FseTableMode::Encoded(&table), &counts, &table);
+    assert_eq!(bits, entropy_cost(&counts, 2, 8) + table.acc_log() as usize);
+    assert!(bits > table.acc_log() as usize);
 }
 
 /// A block stays compressed only when it saves upstream's `minGain`
@@ -2098,22 +2095,69 @@ fn sequence_codes_ride_in_their_lengths_without_touching_them() {
     assert_eq!(one.of_code(), 0);
 }
 
+/// The sequence-code histograms are exact on both sides of the length where
+/// counting switches from one set of tables to two: each count and each
+/// stream's highest code agree with a plain count of the codes written. A
+/// slip in either path (a sequence counted twice, one dropped, the second set
+/// not summed in) shows as a count off by one somewhere.
+#[test]
+fn sequence_code_counts_are_exact_in_either_counting_path() {
+    use super::{SequenceCodeCounts, fill_and_count};
+    // Lengths and offsets that spread the codes over each alphabet, with runs
+    // of the same code back to back, which is what the second set exists for.
+    let make = |len: usize| -> Vec<RawSequence> {
+        (0..len as u32)
+            .map(|i| RawSequence {
+                ll: i.wrapping_mul(7919) % 70_000 / (1 + i % 5),
+                ml: 3 + i.wrapping_mul(104_729) % 65_000 / (1 + i % 7),
+                off_base: 1 + i.wrapping_mul(15_485_863) % 1_000_000 / (1 + i % 3),
+            })
+            .collect()
+    };
+    for len in [0, 1, 17, 1_499, 1_500, 1_501, 3_001] {
+        let mut sequences = make(len);
+        let mut ll: SequenceHistogram = [0; SEQUENCE_CODE_SLOTS];
+        let mut ml: SequenceHistogram = [0; SEQUENCE_CODE_SLOTS];
+        let mut of: SequenceHistogram = [0; SEQUENCE_CODE_SLOTS];
+        let mut hist = [1, 4, 8];
+        let maxima = fill_and_count::<false>(
+            &mut sequences,
+            &mut hist,
+            SequenceCodeCounts {
+                ll: &mut ll,
+                ml: &mut ml,
+                of: &mut of,
+            },
+        );
+        let mut want: [SequenceHistogram; 3] = [[0; SEQUENCE_CODE_SLOTS]; 3];
+        let mut want_max = (0usize, 0usize, 0usize);
+        for seq in &sequences {
+            let (l, m, o) = (
+                seq.ll_code() as usize,
+                seq.ml_code() as usize,
+                seq.of_code() as usize,
+            );
+            want[0][l] += 1;
+            want[1][m] += 1;
+            want[2][o] += 1;
+            want_max = (want_max.0.max(l), want_max.1.max(m), want_max.2.max(o));
+        }
+        assert_eq!([ll, ml, of], want, "{len} sequences");
+        assert_eq!(maxima, want_max, "{len} sequences");
+    }
+}
+
 /// A dictionary's offset table is valid for the frame's first block only: the
 /// offsets later blocks reach can outgrow the codes it was checked for
 /// (zstd_compress.c:4444). Its literal- and match-length tables stay valid.
 #[test]
 fn a_dictionary_offset_table_is_valid_for_the_first_block_only() {
-    use crate::encoding::frame_compressor::SharedFseTable;
-    let table = || build_table_from_symbol_counts(&[1, 1], 5, false);
+    let table = build_table_from_symbol_counts(&[1, 1], 5, false);
+    // SAFETY: the table outlives the slots, all in this test.
+    let lent = unsafe { DictTable::new(&table) };
     let mut tables = FseTables::new();
-    tables.ll_previous = Some(PreviousFseTable::Dictionary(
-        SharedFseTable::new(table()),
-        1,
-    ));
-    tables.of_previous = Some(PreviousFseTable::Dictionary(
-        SharedFseTable::new(table()),
-        1,
-    ));
+    tables.ll_previous = Some(PreviousFseTable::Dictionary(lent, Some(1)));
+    tables.of_previous = Some(PreviousFseTable::Dictionary(lent, Some(1)));
     tables.end_block();
     assert!(
         tables
@@ -2127,4 +2171,19 @@ fn a_dictionary_offset_table_is_valid_for_the_first_block_only() {
             .as_ref()
             .is_some_and(|previous| previous.covered_through().is_none())
     );
+}
+
+/// A compressor whose matcher can cross threads can cross them too: lending a
+/// dictionary's tables by address must not take `Send` or `Sync` away from
+/// `FrameCompressor` or `CompressionContext`. Compiling is the assertion. Only
+/// where the shared handles are `Arc`: with `Rc` neither type crosses threads.
+#[cfg(target_has_atomic = "ptr")]
+#[test]
+fn a_compressor_with_a_thread_safe_matcher_stays_send_and_sync() {
+    fn send_and_sync<T: Send + Sync>() {}
+    send_and_sync::<super::EntropyOnlyMatcher>();
+    send_and_sync::<
+        crate::encoding::FrameCompressor<&'static [u8], Vec<u8>, super::EntropyOnlyMatcher>,
+    >();
+    send_and_sync::<crate::encoding::CompressionContext<super::EntropyOnlyMatcher>>();
 }

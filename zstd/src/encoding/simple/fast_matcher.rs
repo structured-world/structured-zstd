@@ -65,8 +65,8 @@ use super::fast_kernel::kernel::compress_block_fast;
 use super::fast_kernel::kernel::{DICT_TAG_BITS, DICT_TAG_MASK};
 
 /// Upstream zstd `ZSTD_defaultCParameters[level=1][srcSize > 256 KiB][Fast]`
-/// constants. Kept for `MatchGeneratorDriver::new`'s initial-state
-/// matcher (which runs BEFORE any `reset` from a resolved
+/// constants. Kept for a driver's initial-state Fast matcher (which runs
+/// BEFORE any `reset` from a resolved
 /// `LevelParams`). Production calls thread per-level values
 /// (`fast_hash_log`, `fast_mls`, `fast_step_size`) through
 /// `LevelParams` instead.
@@ -574,6 +574,11 @@ impl FastKernelMatcher {
     /// which lays it out in the workspace at the frame's resolved width. Used
     /// by `MatchGeneratorDriver`, which builds the matcher before any source
     /// size is known.
+    ///
+    /// Inlined, as is [`Self::with_params_table`], so the driver writes the
+    /// matcher straight into its storage: out of line it is returned through
+    /// a temporary and copied in.
+    #[inline(always)]
     pub(crate) fn with_params_deferred(
         window_log: u8,
         hash_log: u32,
@@ -589,6 +594,7 @@ impl FastKernelMatcher {
         )
     }
 
+    #[inline(always)]
     fn with_params_table(
         window_log: u8,
         // Redundant here (`hash_table` is already built at this shape), kept in
@@ -928,16 +934,23 @@ impl FastKernelMatcher {
         // the table starts over, and past what a tagged slot holds at all the
         // frame runs untagged.
         let tagged = self.hash_table.is_tagged();
+        // The borrowed-dictionary scan carries its cursor up to
+        // `SLOT_SCAN_OVERRUN` past the last position it stores; where `usize`
+        // is 32 bits, that has to stay inside it too.
         let slot_limit = if tagged {
             TAGGED_POSITION_LIMIT as u64
         } else {
             u64::from(u32::MAX)
-        };
-        // A copied dictionary sits in front of the input in the positions the
-        // scan stores, and is already in the table: the driver scans such a
-        // frame in place only when the two together fit a tagged slot, in a
-        // table that starts at bias 0, so this never clears it.
-        let joined_len = buffer.len() as u64 + self.loaded_dict_end as u64;
+        }
+        .min(usize::MAX as u64 - super::fast_kernel::kernel::SLOT_SCAN_OVERRUN as u64);
+        // A dictionary sits in front of the input in the positions the scan
+        // stores: a copied one (`loaded_dict_end`), or an attached one's
+        // region, which the borrowed-dictionary scan adds to every input
+        // position. A copied one is already in the table: the driver scans
+        // such a frame in place only when the two together fit a tagged slot,
+        // in a table that starts at bias 0, so this never clears it.
+        let joined_len =
+            buffer.len() as u64 + self.loaded_dict_end.max(self.dict.region_len()) as u64;
         debug_assert!(
             self.loaded_dict_end == 0
                 || joined_len + u64::from(self.hash_table.bias()) <= slot_limit,
@@ -2386,6 +2399,12 @@ impl FastKernelMatcher {
         if self.hash_table.is_tagged() && !tagged_positions_fit(self.max_window_size) {
             self.hash_table.untag_empty();
         }
+    }
+
+    /// Copy a dictionary the history holds borrowed into its own room, before
+    /// the dictionary goes away.
+    pub(crate) fn release_borrowed_history(&mut self) {
+        self.history.release_borrowed();
     }
 
     /// Moves the main table and the history out of the context's workspace, for

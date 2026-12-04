@@ -47,6 +47,7 @@
 //! a given level (window + match-finder tables + block staging).
 
 pub(crate) mod block_header;
+pub(crate) mod block_ledger;
 pub(crate) mod blocks;
 pub(crate) mod cparams;
 pub(crate) mod dict_attach;
@@ -138,13 +139,23 @@ use crate::io::{Read, Write};
 use alloc::vec::Vec;
 
 /// The byte `bytes` repeats throughout, when it is one byte repeated (an empty
-/// slice repeats none). Asked as whether the slice equals itself shifted by
-/// one, which is a `memcmp` over the whole of it: vectorised, where a scan that
-/// stops at the first other byte runs a byte at a time.
+/// slice repeats none). The first bytes are compared in place: almost every
+/// block and literals section differs within them, so that answer comes with
+/// no call. Past them it is asked as whether the slice equals itself shifted
+/// by one, a `memcmp` over the rest: vectorised, where a scan that stops at
+/// the first other byte runs a byte at a time.
 #[inline]
 pub(crate) fn repeated_byte(bytes: &[u8]) -> Option<u8> {
+    const HEAD: usize = 16;
     let (&first, rest) = bytes.split_first()?;
-    (rest == &bytes[..rest.len()]).then_some(first)
+    let head = rest.len().min(HEAD);
+    for &byte in &rest[..head] {
+        if byte != first {
+            return None;
+        }
+    }
+    // `rest[head..]` is `bytes[head + 1..]`, each byte against the one before.
+    (rest[head..] == bytes[head..rest.len()]).then_some(first)
 }
 
 /// Convenience function to compress some source into a target without reusing any resources of the compressor

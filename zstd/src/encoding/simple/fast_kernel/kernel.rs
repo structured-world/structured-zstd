@@ -119,6 +119,16 @@ const MAX_STEP_SIZE: usize = 1 << 20;
 /// no-match step half as often as the plain fast scan.
 const K_STEP_INCR_DICT: usize = 1 << SEARCH_STRENGTH;
 
+/// How far past the last position it may store the borrowed-dictionary scan
+/// carries its slot-coordinate cursor and step threshold: the cursor passes
+/// the limit by one step, at most `MAX_STEP_SIZE` plus one ramp per
+/// `K_STEP_INCR_DICT` bytes of a block, and the threshold sits at most one
+/// ramp interval past the cursor. Where `usize` is 32 bits the positions a
+/// window may take stop this far short of its top.
+pub(crate) const SLOT_SCAN_OVERRUN: usize = MAX_STEP_SIZE
+    + crate::common::MAX_BLOCK_SIZE as usize / K_STEP_INCR_DICT
+    + 2 * K_STEP_INCR_DICT;
+
 /// Upstream zstd `HASH_READ_SIZE`. The forward-progress invariant is that the
 /// hash read at `ip0` MUST stay inside `[base, iend)`, so the
 /// `ilimit = iend - HASH_READ_SIZE` cap is applied to the loop
@@ -136,6 +146,14 @@ const HASH_READ_SIZE: usize = 8;
 /// lands in (only adds the collision-reject), keeping the every-position
 /// last-wins fill's nearest-occurrence guarantee intact.
 pub(crate) const DICT_TAG_BITS: u32 = 8;
+
+/// Marks the path that calls it as rarely taken, so the branch into it stays
+/// a branch rather than a select computed on every pass (`core::hint::
+/// cold_path`, which the supported toolchains do not all have yet). Inlined
+/// to nothing.
+#[cold]
+#[inline(always)]
+fn cold() {}
 pub(crate) const DICT_TAG_MASK: u32 = (1 << DICT_TAG_BITS) - 1;
 
 /// Tagged dictionary-table lookup (upstream zstd
@@ -1860,8 +1878,8 @@ fn compress_block_fast_dict_borrowed_impl<
     // the hot loop — a mismatched hash_log would hash with `main_table` then
     // index past `dict_table`, and `step_size < 2` would stall the scan.
     assert!(
-        step_size >= 2,
-        "borrowed dict kernel requires step_size >= 2 (got {step_size})",
+        (2..=MAX_STEP_SIZE).contains(&step_size),
+        "borrowed dict kernel requires step_size in 2..={MAX_STEP_SIZE} (got {step_size})",
     );
     assert_eq!(MLS, main_table.mls());
     assert_eq!(MLS, dict_table.mls());
@@ -1927,6 +1945,23 @@ fn compress_block_fast_dict_borrowed_impl<
     let (main_tbl, main_hlog, main_bias) = main_table.hot_state_biased();
     let prefix_start_index = prefix_start_index + main_bias;
     let input_index = dict_end as u32 + main_bias;
+    // The address a main slot names: the input's base moved back by
+    // `input_index`, so a candidate is one add off a slot, as upstream's
+    // `base + matchIndex`, rather than a subtraction of `input_index` (a value
+    // the loop keeps on the stack) and an add per position. Only an in-range
+    // slot's address is read, and it lands inside the input.
+    let slot_base = inp_base.wrapping_sub(input_index as usize);
+    let iidx = input_index as usize;
+    // The window was accepted with room for the scan's overrun past its last
+    // position (`set_borrowed_window`), so neither the cursor nor the step
+    // threshold below can wrap.
+    debug_assert!(
+        ilimit
+            .checked_add(iidx)
+            .and_then(|end| end.checked_add(SLOT_SCAN_OVERRUN))
+            .is_some(),
+        "a borrowed scan up to slot {ilimit} + {iidx} leaves no room for its overrun"
+    );
     let dict_slots = dict_table.dict_slots();
 
     // Inner-loop result: literals end (input offset), raw match offset, match
@@ -1945,30 +1980,50 @@ fn compress_block_fast_dict_borrowed_impl<
         let mut main_idx = unsafe { *main_tbl.get_unchecked(hash0 as usize) };
         let mut dict_idx =
             unsafe { dict_lookup::<MLS>(dict_slots, inp_base.add(ip0), dict_hash_log) };
-        let mut curr = ip0;
 
         // No-match step accelerator (upstream zstd `zstd_fast.c:552-554`),
         // reset once per found match; see the flat kernel for the rationale.
         let mut step = step_size;
-        let mut next_step = ip0 + K_STEP_INCR_DICT;
+
+        // The scan runs in slot coordinates, an input offset plus `iidx`: the
+        // value the main table stores is then the position itself and every
+        // read is off `slot_base`, so neither the input's base nor
+        // `input_index` stays live in the loop (upstream's one coordinate,
+        // `base + index`). The bounds move over once here; a position goes back
+        // to an input offset only on the paths that found a match.
+        // `rep1_from` is `usize::MAX` when no repeat can reach the input, and
+        // must stay so: the clamp is the meaning, not a mask. Any other value is
+        // an offset plus a floor, far below the type's range.
+        let ilimit_s = ilimit + iidx;
+        let rep1_from_s = rep1_from.saturating_add(iidx);
+        let mut next_step_s = ip0 + K_STEP_INCR_DICT + iidx;
+        let mut s0 = ip0 + iidx;
+        let mut s1 = ip1 + iidx;
 
         let found: Option<DictMatch> = loop {
-            // SAFETY: ip1 <= ilimit ⇒ ≥ 8 readable bytes at ip1.
-            let hash1 = unsafe { hash_ptr_raw::<MLS>(inp_base.add(ip1), main_hlog) };
-            let cur_abs = dict_end + curr;
-            // Insert current position into the MAIN table.
-            unsafe { *main_tbl.get_unchecked_mut(hash0 as usize) = curr as u32 + input_index };
+            // SAFETY: s1 <= ilimit_s ⇒ ≥ 8 readable bytes at the slot's input
+            // offset.
+            let hash1 = unsafe { hash_ptr_raw::<MLS>(slot_base.wrapping_add(s1), main_hlog) };
+            // Insert current position into the MAIN table: its slot is the
+            // position (`ip0 + input_index`, wrapping as the `u32` sum did).
+            unsafe { *main_tbl.get_unchecked_mut(hash0 as usize) = s0 as u32 };
 
-            // Repcode probe for a match starting at curr + 1. One compare settles
+            // Repcode probe for a match starting at ip0 + 1. One compare settles
             // what upstream settles with its checked offsets (zstd_fast.c:535-538):
             // past `rep1_from` the candidate is in the input and in the window.
-            let rep_off = curr + 1;
-            if rep_off >= rep1_from {
-                let cand_off = rep_off - offset_1 as usize;
-                // SAFETY: `curr < ip1 <= ilimit` leaves 8 readable bytes at
-                // `rep_off`, and `cand_off < rep_off`. `cpl` is bounded by
-                // `block_end - (rep_off + 4)` on the leading side.
-                if unsafe { read32(inp_base.add(rep_off)) == read32(inp_base.add(cand_off)) } {
+            let rep_s = s0 + 1;
+            if rep_s >= rep1_from_s {
+                let cand_s = rep_s - offset_1 as usize;
+                // SAFETY: `s0 < s1 <= ilimit_s` leaves 8 readable bytes at
+                // `rep_s`, and `cand_s < rep_s` lies in the input past the floor.
+                if unsafe {
+                    read32(slot_base.wrapping_add(rep_s)) == read32(slot_base.wrapping_add(cand_s))
+                } {
+                    let ip0 = s0 - iidx;
+                    let rep_off = ip0 + 1;
+                    let cand_off = rep_off - offset_1 as usize;
+                    // SAFETY: `cpl` is bounded by `block_end - (rep_off + 4)`
+                    // on the leading side.
                     let m_len = 4 + unsafe {
                         cpl(
                             inp_base.add(rep_off + 4),
@@ -1980,17 +2035,19 @@ fn compress_block_fast_dict_borrowed_impl<
                         lit_end: rep_off,
                         offset: offset_1 as usize,
                         m_len,
-                        curr,
+                        curr: ip0,
                     });
                 }
-            } else if offset_1 > 0 && cur_abs + 1 >= offset_1 as usize + window_low {
+            } else if offset_1 > 0 && dict_end + (s0 - iidx) + 1 >= offset_1 as usize + window_low {
+                let ip0 = s0 - iidx;
+                let cur_abs = dict_end + ip0;
                 // The candidate sits in the dict (offsets primed from the
                 // dictionary's repToConfirm); `borrowed_candidate_len` routes it.
                 let rep_abs = cur_abs + 1 - offset_1 as usize;
                 let m_len = unsafe {
                     borrowed_candidate_len(
                         rep_abs,
-                        curr + 1,
+                        ip0 + 1,
                         dict_end,
                         dict,
                         inp,
@@ -2001,10 +2058,10 @@ fn compress_block_fast_dict_borrowed_impl<
                 };
                 if m_len >= 4 {
                     break Some(DictMatch {
-                        lit_end: curr + 1,
+                        lit_end: ip0 + 1,
                         offset: offset_1 as usize,
                         m_len,
-                        curr,
+                        curr: ip0,
                     });
                 }
             }
@@ -2019,6 +2076,7 @@ fn compress_block_fast_dict_borrowed_impl<
             {
                 let dpos = dict_idx as usize;
                 if dict_idx >= 1 && dpos < dict_end && dpos >= window_low {
+                    let ip0 = s0 - iidx;
                     // Four bytes decide it before anything counts, the way
                     // upstream does (`MEM_read32(dictMatch) == MEM_read32(ip0)`,
                     // zstd_fast.c:578). A tag hit is only a candidate, and on
@@ -2054,24 +2112,23 @@ fn compress_block_fast_dict_borrowed_impl<
                     // positions keep the counting form.
                     let m0 = if dpos + 4 <= dict_end {
                         // SAFETY: `dpos + 4 <= dict_end == dict.len()`, and
-                        // `curr <= ilimit` leaves 8 readable bytes at `curr`.
-                        let (cand4, cur4) = unsafe {
-                            (read32(dict.as_ptr().add(dpos)), read32(inp_base.add(curr)))
-                        };
+                        // `ip0 <= ilimit` leaves 8 readable bytes at `ip0`.
+                        let (cand4, cur4) =
+                            unsafe { (read32(dict.as_ptr().add(dpos)), read32(inp_base.add(ip0))) };
                         if cand4 == cur4 && main_idx < prefix_start_index {
                             // Those four are established, so the count resumes
                             // past them rather than re-reading them.
-                            count_forward_dict_2segment(dict, dpos, inp, curr, 4)
+                            count_forward_dict_2segment(dict, dpos, inp, ip0, 4)
                         } else {
                             0
                         }
                     } else if main_idx < prefix_start_index {
-                        count_forward_dict_2segment(dict, dpos, inp, curr, 0)
+                        count_forward_dict_2segment(dict, dpos, inp, ip0, 0)
                     } else {
                         0
                     };
                     if m0 >= 4 {
-                        let mut match_ip = curr;
+                        let mut match_ip = ip0;
                         let mut match_pos = dpos;
                         let mut m_len = m0;
                         // Backward catch-up into the dict (current side in input,
@@ -2094,7 +2151,7 @@ fn compress_block_fast_dict_borrowed_impl<
                             lit_end: match_ip,
                             offset,
                             m_len,
-                            curr,
+                            curr: ip0,
                         });
                     }
                 }
@@ -2120,13 +2177,13 @@ fn compress_block_fast_dict_borrowed_impl<
                 // valid input offset with ≥ 4 readable bytes; otherwise
                 // `CMOV_DUMMY` (4 bytes) is read instead.
                 let mval_addr = if in_range {
-                    unsafe { inp_base.add((main_idx - input_index) as usize) }
+                    slot_base.wrapping_add(main_idx as usize)
                 } else {
                     CMOV_DUMMY.as_ptr()
                 };
                 // The bytes first and the floor after them, fenced apart for the
                 // reason `match_found` gives.
-                if unsafe { read32(inp_base.add(ip0)) != read32(mval_addr) } {
+                if unsafe { read32(slot_base.wrapping_add(s0)) != read32(mval_addr) } {
                     false
                 } else {
                     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
@@ -2135,11 +2192,12 @@ fn compress_block_fast_dict_borrowed_impl<
             } else {
                 main_idx >= prefix_start_index
                     && unsafe {
-                        read32(inp_base.add(ip0))
-                            == read32(inp_base.add((main_idx - input_index) as usize))
+                        read32(slot_base.wrapping_add(s0))
+                            == read32(slot_base.wrapping_add(main_idx as usize))
                     }
             };
             if main_valid {
+                let ip0 = s0 - iidx;
                 let mut match_ip = ip0;
                 let mut match_pos = (main_idx - input_index) as usize;
                 let mut m_len = 4 + unsafe {
@@ -2166,23 +2224,28 @@ fn compress_block_fast_dict_borrowed_impl<
                     lit_end: match_ip,
                     offset,
                     m_len,
-                    curr,
+                    curr: ip0,
                 });
             }
 
             // Prepare next iteration.
-            dict_idx = unsafe { dict_lookup::<MLS>(dict_slots, inp_base.add(ip1), dict_hash_log) };
+            dict_idx = unsafe {
+                dict_lookup::<MLS>(dict_slots, slot_base.wrapping_add(s1), dict_hash_log)
+            };
             main_idx = unsafe { *main_tbl.get_unchecked(hash1 as usize) };
-            if ip1 >= next_step {
+            // Taken once every `K_STEP_INCR_DICT` bytes scanned, so a branch
+            // as upstream's, not the compare-and-select it compiled to, which
+            // ran on every position and chained `step` and `next_step` into it.
+            if s1 >= next_step_s {
+                cold();
                 step += 1;
-                next_step += K_STEP_INCR_DICT;
+                next_step_s += K_STEP_INCR_DICT;
             }
-            ip0 = ip1;
-            ip1 += step;
-            if ip1 > ilimit {
+            s0 = s1;
+            s1 += step;
+            if s1 > ilimit_s {
                 break None;
             }
-            curr = ip0;
             hash0 = hash1;
         };
 

@@ -607,6 +607,6 @@ fn staging_an_empty_borrowed_block_changes_nothing() {
     // The next block still stages from where the last real one ended.
     t.stage_borrowed_block(16, 48);
     assert_eq!(t.window_size, 48);
-    assert_eq!(t.chunk_lens.back(), Some(&32));
+    assert_eq!(t.chunk_lens.back(), Some(32));
     t.clear_borrowed_window();
 }

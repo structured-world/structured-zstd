@@ -44,21 +44,26 @@ pub(crate) struct Published<T> {
 /// later one whose geometry matches (upstream `cdict->matchState`, built once
 /// in `ZSTD_createCDict`). Set once: a compressor resolving another geometry
 /// builds its own table, as it would without the slot.
-pub(crate) struct DictIndexSlot<T> {
-    /// A leaked `Box<Published<T>>` once published, freed with the slot.
+pub(crate) type DictIndexSlot<T> = PublishOnce<Published<T>>;
+
+/// A value a prepared dictionary keeps for every compressor it is attached
+/// to, published by the first one that derives it. Set once: a compressor
+/// that needs another value derives its own, as it would without the slot.
+pub(crate) struct PublishOnce<V> {
+    /// A leaked `Box<V>` once published, freed with the slot.
     #[cfg(target_has_atomic = "ptr")]
-    table: core::sync::atomic::AtomicPtr<Published<T>>,
-    /// The slot owns a `Shared<T>`, and is `Send` / `Sync` only as that is;
-    /// the atomic pointer alone would claim both for any `T`.
+    table: core::sync::atomic::AtomicPtr<V>,
+    /// The slot owns a `V`, and is `Send` / `Sync` only as that is; the
+    /// atomic pointer alone would claim both for any `V`.
     #[cfg(target_has_atomic = "ptr")]
-    _owns: core::marker::PhantomData<Shared<T>>,
+    _owns: core::marker::PhantomData<alloc::boxed::Box<V>>,
     /// Without atomic pointers the dictionary is held by `Rc` and stays on
     /// one thread.
     #[cfg(not(target_has_atomic = "ptr"))]
-    table: core::cell::OnceCell<Published<T>>,
+    table: core::cell::OnceCell<V>,
 }
 
-impl<T> Default for DictIndexSlot<T> {
+impl<V> Default for PublishOnce<V> {
     fn default() -> Self {
         Self {
             #[cfg(target_has_atomic = "ptr")]
@@ -71,9 +76,19 @@ impl<T> Default for DictIndexSlot<T> {
     }
 }
 
-impl<T> DictIndexSlot<T> {
-    /// The published table, if any.
-    pub(crate) fn get(&self) -> Option<&Published<T>> {
+impl<V> PublishOnce<V> {
+    /// Heap bytes of the slot's own allocation: the boxed value once
+    /// published (held inline without atomic pointers).
+    pub(crate) fn slot_heap_size(&self) -> usize {
+        #[cfg(target_has_atomic = "ptr")]
+        let slot = core::mem::size_of::<V>();
+        #[cfg(not(target_has_atomic = "ptr"))]
+        let slot = 0;
+        self.get().map_or(0, |_| slot)
+    }
+
+    /// The published value, if any.
+    pub(crate) fn get(&self) -> Option<&V> {
         #[cfg(target_has_atomic = "ptr")]
         {
             let published = self.table.load(core::sync::atomic::Ordering::Acquire);
@@ -86,13 +101,13 @@ impl<T> DictIndexSlot<T> {
         self.table.get()
     }
 
-    /// Publish the table `make` returns, unless one already is: `make` runs
+    /// Publish the value `make` returns, unless one already is: `make` runs
     /// only for an empty slot, so a compressor that finds the slot taken (the
-    /// one it attached, or another compressor's) takes no handle on its table.
-    /// Another compressor may still publish first; the slot keeps that table,
-    /// which a compressor at its geometry attaches while one at another builds
-    /// its own.
-    pub(crate) fn publish_with(&self, make: impl FnOnce() -> Option<Published<T>>) {
+    /// table it attached, or another compressor's) takes no handle on it.
+    /// Another compressor may still publish first; the slot keeps that value,
+    /// which a compressor that needs it takes while one that needs another
+    /// derives its own.
+    pub(crate) fn publish_with(&self, make: impl FnOnce() -> Option<V>) {
         #[cfg(target_has_atomic = "ptr")]
         {
             use core::sync::atomic::Ordering;
@@ -128,7 +143,7 @@ impl<T> DictIndexSlot<T> {
 }
 
 #[cfg(target_has_atomic = "ptr")]
-impl<T> Drop for DictIndexSlot<T> {
+impl<V> Drop for PublishOnce<V> {
     fn drop(&mut self) {
         let published = *self.table.get_mut();
         if !published.is_null() {
@@ -139,24 +154,20 @@ impl<T> Drop for DictIndexSlot<T> {
     }
 }
 
-impl<T: DictTableHeap> DictIndexSlot<T> {
+impl<T: DictTableHeap> PublishOnce<Published<T>> {
     /// Heap bytes the slot accounts for: its own allocation, and the
     /// published table when nothing but the slot holds it any more. A table a
     /// compressor still holds is that compressor's to report, so one owner of
     /// both counts it once.
     fn heap_size(&self) -> usize {
-        self.get().map_or(0, |published| {
-            #[cfg(target_has_atomic = "ptr")]
-            let slot = core::mem::size_of::<Published<T>>();
-            #[cfg(not(target_has_atomic = "ptr"))]
-            let slot = 0;
-            let table = if Shared::strong_count(&published.table) == 1 {
+        let table = self.get().map_or(0, |published| {
+            if Shared::strong_count(&published.table) == 1 {
                 shared_allocation_size::<T>() + published.table.heap_bytes()
             } else {
                 0
-            };
-            slot + table
-        })
+            }
+        });
+        self.slot_heap_size() + table
     }
 }
 

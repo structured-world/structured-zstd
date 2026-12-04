@@ -39,7 +39,6 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use core::hash::Hasher;
 use twox_hash::XxHash64;
 
 use super::opt::ldm::HcRawSeq;
@@ -172,9 +171,10 @@ impl LdmProducer {
                 }
                 let split_abs = ip_abs + split - min_match;
                 let split_idx = split_abs - history_abs_start;
-                let mut hasher = XxHash64::with_seed(LDM_XXH64_SEED);
-                hasher.write(&live_history[split_idx..split_idx + min_match]);
-                let xxhash = hasher.finish();
+                let xxhash = XxHash64::oneshot(
+                    LDM_XXH64_SEED,
+                    &live_history[split_idx..split_idx + min_match],
+                );
                 self.hash_table
                     .ensure_room_for(split_abs, 1usize << self.params.window_log);
                 self.hash_table.insert_absolute(
@@ -303,12 +303,18 @@ impl LdmProducer {
             let (hashed, num_splits) =
                 gear_hash::feed(&mut self.hash_state, chunk, &mut self.splits_scratch);
 
-            // Two-pass over the batch like upstream zstd. The first pass
-            // prepares (hash, checksum) for every split (upstream zstd
-            // does it for PREFETCH_L1; we leave the entries in
-            // `splits_scratch` and recompute the per-split state
-            // in pass two — Rust's optimiser folds the duplicated
-            // work). Pass two is the verify + emit + insert loop.
+            // The table stores positions as `u32` offsets relative to its
+            // `position_base` (upstream zstd's rebase scheme, see `table.rs`).
+            // Every split of the batch lies at or below `ip_abs + hashed`, so
+            // room for that position is room for the whole batch.
+            self.hash_table
+                .ensure_room_for(ip_abs + hashed, 1usize << self.params.window_log);
+
+            // One pass over the batch: hash, verify, emit, insert. Upstream
+            // hashes the batch first to prefetch each bucket
+            // (`zstd_ldm.c:389-399`); here that pass measured slower, the
+            // table of a frame being cached and the staged candidates a
+            // store and a reload per split.
             let mut split_n = 0usize;
             while split_n < num_splits {
                 let s = self.splits_scratch[split_n];
@@ -329,20 +335,12 @@ impl LdmProducer {
                 }
 
                 let split_idx = to_idx(split_abs);
-                let window_end_idx = to_idx(window_end_abs);
-                let mut hasher = XxHash64::with_seed(LDM_XXH64_SEED);
-                hasher.write(&live_history[split_idx..window_end_idx]);
-                let xxhash = hasher.finish();
+                let xxhash = XxHash64::oneshot(
+                    LDM_XXH64_SEED,
+                    &live_history[split_idx..split_idx + min_match],
+                );
                 let hash_id = (xxhash as u32) & hash_id_mask;
                 let checksum = (xxhash >> 32) as u32;
-
-                // The table stores positions as `u32` offsets
-                // relative to its internal `position_base` (upstream zstd
-                // rebase scheme — see `table.rs`); ensure room
-                // before every insert so streams beyond
-                // `u32::MAX` rebase transparently.
-                self.hash_table
-                    .ensure_room_for(split_abs, 1usize << self.params.window_log);
 
                 // Upstream zstd `zstd_ldm.c:420-426`: if this split would
                 // emit a sequence overlapping the previous one,

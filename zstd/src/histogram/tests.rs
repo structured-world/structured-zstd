@@ -1,4 +1,30 @@
-use super::{PARALLEL_COUNT_THRESHOLD, count_bytes, count_bytes_scalar, count_bytes_uninit};
+use super::{
+    PARALLEL_COUNT_THRESHOLD, count_bytes, count_bytes_parallel, count_bytes_scalar,
+    count_bytes_uninit,
+};
+
+/// The striped count loads each word one step ahead of counting it, so the
+/// word loaded last is counted by the byte tail: every length's remainder past
+/// the last full step, and lengths too short for any step, must count exactly
+/// what the scalar count does, or a byte is lost or counted twice.
+#[test]
+fn count_bytes_parallel_counts_every_remainder_exactly() {
+    let lengths = (0..48).chain((0..32).map(|r| 4096 + r));
+    for len in lengths {
+        let data = make_data(len, 0x5EED ^ len as u64);
+        let mut scalar = [0usize; 256];
+        let scalar_meta = count_bytes_scalar(&data, &mut scalar);
+        let mut storage = core::mem::MaybeUninit::new([0x77usize; 256]);
+        let meta = count_bytes_parallel(&data, &mut storage);
+        // SAFETY: the striped count writes all 256 counts.
+        let counts = unsafe { storage.assume_init() };
+        assert_eq!(counts, scalar, "len {len}");
+        assert_eq!(meta.1, scalar_meta.1, "largest, len {len}");
+        if len > 0 {
+            assert_eq!(meta.0, scalar_meta.0, "max symbol, len {len}");
+        }
+    }
+}
 
 fn make_data(len: usize, seed: u64) -> alloc::vec::Vec<u8> {
     let mut state = seed;

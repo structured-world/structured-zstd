@@ -118,6 +118,38 @@ fn a_borrowed_window_past_a_bare_tables_range_clears_it() {
     m.clear_borrowed_window();
 }
 
+/// An attached dictionary's scan stores each input position past the
+/// dictionary's region, so a carried bias that leaves room for the input alone,
+/// but not for the dictionary in front of it, starts the table over as well.
+#[test]
+fn a_borrowed_window_past_the_range_with_its_attached_dictionary_clears_it() {
+    let dict: alloc::vec::Vec<u8> = (0..4096u32)
+        .map(|i| (i.wrapping_mul(37) ^ (i >> 5)) as u8)
+        .collect();
+    let mut m = FastKernelMatcher::with_params(20, 16, 4, 2);
+    m.commit_input(dict.clone());
+    m.skip_matching_for_dict_prime(dict.len());
+    assert!(m.dict_is_attached(), "precondition: an attached dictionary");
+    assert_eq!(m.loaded_dict_end, 0, "precondition: attached, not copied");
+    let limit = if m.hash_table.is_tagged() {
+        TAGGED_POSITION_LIMIT as u32
+    } else {
+        u32::MAX
+    };
+    let input = alloc::vec![0u8; 4096];
+    m.hash_table
+        .advance_epoch(limit - input.len() as u32 - 100, 0);
+    assert_ne!(m.hash_table.bias(), 0, "precondition: a carried bias");
+    // SAFETY: `input` outlives the window, cleared before it drops.
+    unsafe { m.set_borrowed_window(&input) };
+    assert_eq!(
+        m.hash_table.bias(),
+        0,
+        "the dictionary's region pushes the input's positions past a slot"
+    );
+    m.clear_borrowed_window();
+}
+
 /// A borrowed buffer longer than a tagged slot can position runs the frame
 /// untagged: the table is cleared and its slots go bare.
 #[test]

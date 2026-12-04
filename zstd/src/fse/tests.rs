@@ -1,5 +1,56 @@
 use super::*;
 
+/// The sequence loop's view copies only the transforms of the codes a block
+/// asks for, rounded up to four. A code past them would read uninitialised
+/// memory; debug builds stop it at the read instead.
+fn sequence_view_for(
+    storage: &mut core::mem::MaybeUninit<fse_encoder::SequenceStateTables>,
+    symbols: [usize; 3],
+) -> &fse_encoder::SequenceStateTables {
+    unsafe fn copy(src: *const u8, dst: *mut u8, len: usize) {
+        // SAFETY: as `SequenceStateTables::init` requires of its copy.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+    let table = fse_encoder::default_ll_table();
+    // A `&'static` table or a box, by target; either derefs to the table.
+    let table: &fse_encoder::FSETable = core::ops::Deref::deref(&table);
+    // SAFETY: `copy` is a plain non-overlapping copy, callable everywhere.
+    unsafe {
+        fse_encoder::SequenceStateTables::init(
+            storage,
+            [Some(table), Some(table), Some(table)],
+            symbols,
+            copy,
+        )
+    }
+}
+
+/// Every code below the count a stream was built for, rounded up to the
+/// chunk, reads a transform.
+#[test]
+fn sequence_view_reads_the_codes_it_was_built_for() {
+    let mut storage = core::mem::MaybeUninit::uninit();
+    let view = sequence_view_for(&mut storage, [3, 36, 1]);
+    for symbol in 0..4 {
+        view.next_state::<0>(symbol, 0);
+    }
+    for symbol in 0..36 {
+        view.next_state::<1>(symbol, 0);
+    }
+    view.next_state::<2>(0, 0);
+}
+
+/// A code past what the stream wrote (bound 3 writes codes 0..4) is caught
+/// before its transform is read.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "code 10 is past the 4 transforms stream 0 wrote")]
+fn sequence_view_refuses_a_code_it_did_not_write() {
+    let mut storage = core::mem::MaybeUninit::uninit();
+    let view = sequence_view_for(&mut storage, [3, 3, 3]);
+    view.next_state::<0>(10, 0);
+}
+
 /// A context takes the room for a Huffman weight description's FSE table on
 /// fresh, zeroed pages as an already blank table and does not clear it first
 /// (`WeightScratch::bind`). That holds only while a blank table is all zero
@@ -264,7 +315,7 @@ fn fse_header_pricing_rejects_single_sample_histogram() {
     // table. Header pricing must trip the same `total > 1` guard as the
     // builder it mirrors, rather than fall through into table-log /
     // normalization arithmetic that underflows on `total <= 1`.
-    let _ = fse_encoder::fse_header_bits_for_counts(&[1], 9, false);
+    let _ = fse_encoder::fse_header_bits_for_counts(&[1usize], 9, false);
 }
 
 #[test]
@@ -291,4 +342,42 @@ fn fse_header_pricing_matches_built_table_header_bits() {
             );
         }
     }
+}
+
+/// Many rare codes overflow the first normalisation, and what they leave is
+/// spread so thin that the second raises its low-one bound: a code under the
+/// raised bound gets a probability of one, and the frequent codes share the
+/// rest. The table still spends exactly its states, in either count width.
+#[test]
+fn a_code_under_the_raised_low_bound_gets_one_state() {
+    const RARE: usize = 29;
+    // 29 rare codes of one, one of 40 and two of about 465: a total of 1000
+    // over 32 codes, so a 64-state table.
+    let mut wide = [1usize; RARE + 3];
+    wide[RARE] = 40;
+    wide[RARE + 1] = 465;
+    wide[RARE + 2] = 466;
+    let narrow: [u32; RARE + 3] = core::array::from_fn(|symbol| wide[symbol] as u32);
+    let check = |table: &fse_encoder::FSETable| {
+        assert_eq!(table.acc_log(), 6);
+        let probabilities: alloc::vec::Vec<i32> = (0..RARE + 3)
+            .map(|symbol| table.symbol_probability(symbol as u8))
+            .collect();
+        assert_eq!(
+            probabilities
+                .iter()
+                .map(|probability| probability.unsigned_abs() as usize)
+                .sum::<usize>(),
+            64
+        );
+        assert!(probabilities[..RARE].iter().all(|&p| p.abs() == 1));
+        assert_eq!(probabilities[RARE], 1, "40 is under the raised bound");
+        assert_eq!(probabilities[RARE + 1] + probabilities[RARE + 2], 34);
+    };
+    let mut table = fse_encoder::FSETable::blank();
+    fse_encoder::build_table_from_counts_into(&wide, 6, false, &mut table);
+    check(&table);
+    let mut table = fse_encoder::FSETable::blank();
+    fse_encoder::build_table_from_counts_into(&narrow, 6, false, &mut table);
+    check(&table);
 }

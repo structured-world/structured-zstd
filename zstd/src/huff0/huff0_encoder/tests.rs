@@ -858,7 +858,7 @@ fn an_unbound_weight_fse_table_leaves_the_workspace_room() {
     use crate::encoding::workspace::{FRESH_PAGES_FROM, IngestPlan, Workspace, no_trailing};
     let mut ws = Workspace::new();
     ws.begin_layout(0, no_trailing, IngestPlan::Stream);
-    ws.reserve_on_fresh_pages(WeightScratch::workspace_bytes());
+    ws.reserve_back_room(WeightScratch::workspace_bytes());
     ws.open(FRESH_PAGES_FROM, usize::MAX);
     let mut scratch = WeightScratch::default();
     scratch.bind(&mut ws);
@@ -874,6 +874,47 @@ fn an_unbound_weight_fse_table_leaves_the_workspace_room() {
         scratch.heap_size(),
         core::mem::size_of::<fse_encoder::FSETable>()
     );
+}
+
+/// A small layout on recycled memory still gives the weight FSE table its
+/// room, so a context built per frame takes no allocation for it; the table is
+/// cleared there on first use (the bytes are not zero), and a later layout over
+/// the same bytes keeps the table an earlier build left instead of clearing it
+/// again, as a reused context did when the table was an allocation of its own.
+#[cfg(feature = "std")]
+#[test]
+fn a_small_layout_holds_the_weight_fse_table_without_an_allocation() {
+    use crate::encoding::workspace::{IngestPlan, Workspace, no_trailing};
+    let lay_out = |ws: &mut Workspace, scratch: &mut WeightScratch| {
+        ws.begin_layout(0, no_trailing, IngestPlan::Stream);
+        ws.reserve_back_room(WeightScratch::workspace_bytes());
+        ws.open(4096, usize::MAX);
+        scratch.bind(ws);
+    };
+    let mut ws = Workspace::new();
+    let mut scratch = WeightScratch::default();
+    lay_out(&mut ws, &mut scratch);
+    // Garbage where the table lies, as recycled memory may hold.
+    // SAFETY: the room holds one table's bytes, all of them this scratch's.
+    unsafe {
+        core::ptr::write_bytes(
+            scratch.weight_fse_table.as_mut_ptr().cast::<u8>(),
+            0xA5,
+            core::mem::size_of::<fse_encoder::FSETable>(),
+        )
+    };
+    let table = scratch.weight_fse_table();
+    assert_eq!(table.table_size, 0, "cleared on first use");
+    table.table_size = 64;
+    assert_eq!(scratch.heap_size(), 0, "no allocation of its own");
+
+    lay_out(&mut ws, &mut scratch);
+    assert_eq!(
+        scratch.weight_fse_table().table_size,
+        64,
+        "the same bytes again keep the table as it was left"
+    );
+    assert_eq!(scratch.heap_size(), 0);
 }
 
 /// The single-build path reads its table off the limited leaves, and the
