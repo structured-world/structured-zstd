@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795991281834,
+  "lastUpdate": 1796370367530,
   "repoUrl": "https://github.com/structured-world/structured-zstd",
   "entries": {
     "structured-zstd vs C FFI (x86_64-gnu)": [
@@ -27758,6 +27758,240 @@ window.BENCHMARK_DATA = {
           {
             "name": "decompress/level_3_dfast/low-entropy-1m/rust_stream/matrix/pure_rust",
             "value": 0.019,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/low-entropy-1m/rust_stream/matrix/c_ffi",
+            "value": 0.155,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/low-entropy-1m/c_stream/matrix/pure_rust",
+            "value": 0.018,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/low-entropy-1m/c_stream/matrix/c_ffi",
+            "value": 0.186,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@polaz.com",
+            "name": "Dmitry Prudnikov",
+            "username": "polaz"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c743f3fea3415d0ad7249c7abc747c629bea40fa",
+          "message": "feat(encoding): borrow a prepared dictionary per frame; faster small dictionary frames and LDM scan (#718)\n\n## Summary\n\n- Level 1 with long-distance matching gets faster: the gear-hash scan\nand the per-split work of the LDM generator cost fewer uops per byte.\nSplit points, sequences and frames are unchanged.\n- Small dictionary frames get faster, most of all with a compressor\nbuilt per frame: the prepared dictionary is borrowed instead of copied\ninto every frame, and the per-frame set-up copies, zeroes and allocates\nless.\n- A compressor can now hold its prepared dictionary by reference:\n`FrameCompressor::new_with_dictionary_hold` with `D =\n&EncoderDictionary` borrows it for the compressor's lifetime, as\n`ZSTD_compress_usingCDict` reads a `CDict`, with no reference count per\nframe.\n\nReplaces #717 (same change, squashed into one commit on `main`).\n\n## Changes\n\nLong-distance matching:\n- `ldm/gear_hash.rs`: the feed walks eight bytes a round with one byte\nindex that addresses the loads and is the split position.\n- `ldm/mod.rs`, `ldm/table.rs`: the table's `u32` room is checked once\nper gear-hash batch; the split window is hashed with the one-shot XXH64;\nthe insert is inlined.\n\nDictionary frames:\n- `frame_compressor.rs`: `DictionaryHold` and\n`new_with_dictionary_hold`; the matcher is built in place, and starts as\nthe backend its level resolves to.\n- `levels/config.rs`, `dict_attach.rs`: a dictionary keeps its resolved\nframe params for every compressor it is attached to; the memo is boxed\nand lends its answer by reference, so the params reach the matcher in\none copy.\n- `frame_compressor.rs`, `streaming_encoder.rs`: a frame reads the\ndictionary's literals Huffman table and its sequence FSE tables by\naddress, with no reference count taken per frame; replacing or removing\nthe dictionary empties the slots that lend them. A compressor stays\n`Send` and `Sync` wherever a shared reference to those tables would be.\n- `workspace.rs`: an attached dictionary stays in the history by\nreference until a write needs it copied; the weight FSE table has room\nin every layout of a frame that codes its literals.\n- `simple/fast_matcher.rs`: a borrowed window starts the table over\nunless the positions it stores, an attached dictionary's region\nincluded, fit a slot.\n- `simple/fast_kernel/kernel.rs`: the borrowed-dictionary scan runs in\none coordinate system (slot positions off one base) and keeps the step\nramp a branch.\n- `block_ledger.rs`: the dfast, row and hash-chain block lengths live\ninline for the common short window.\n- `fse/fse_encoder.rs`, `blocks/compressed.rs`: the sequence loop's\ntable view copies only the transforms a block's codes use; sequence-code\nhistograms count in `u32`, and a block under 1500 sequences counts into\none table set, as upstream's `HIST_countFast_wksp` does.\n- `huff0`, `histogram.rs`, `encoding/mod.rs`: unchecked rank indexing, a\nhistogram loop that counts each word right after loading the next, an\nin-place repeated-byte test.\n\nHarnesses: `examples/dict_samples_loop.rs` (FastCOVER's samples through\nour encoder or libzstd's, reused or fresh context per frame),\n`examples/dfast_branch_profile.rs` takes a chunk size.\n\nOutput is byte-identical to `main` at every level, with and without a\ndictionary.\n\n## Measurements\n\nBroadwell, `bench` profile, x86-64-v3, five interleaved rounds per cell.\nFrames are byte-identical, so only time moves.\n\nDictionary frames (`examples/dict_samples_loop.rs`: the first 8 KiB, 64\nKiB or 1 MiB of z000033 cut into FastCOVER's samples, compressed with\nthe dictionary FastCOVER trains on them; `fresh` builds a compressor per\nframe), cycles this PR / before it, and our speed against libzstd in the\nsame run (above 1 is faster):\n\n| frames | level | fresh: PR / before | fresh: vs libzstd | reused: PR /\nbefore | reused: vs libzstd |\n|---|---:|---:|---|---:|---|\n| 16 x 512 B | 1 | 0.590 | 0.65 -> 1.10 | 0.581 | 0.65 -> 1.13 |\n| 16 x 512 B | 3 | 0.709 | 0.69 -> 0.98 | 0.698 | 0.71 -> 1.02 |\n| 16 x 512 B | 9 | 0.955 | 1.09 -> 1.14 | 0.959 | 1.14 -> 1.18 |\n| 16 x 4 KiB | 1 | 0.896 | 0.92 -> 1.02 | 0.915 | 0.92 -> 1.01 |\n| 16 x 4 KiB | 3 | 0.952 | 0.95 -> 1.00 | 0.974 | 0.99 -> 1.01 |\n| 16 x 4 KiB | 9 | 0.991 | 0.99 -> 1.00 | 0.989 | 0.99 -> 1.00 |\n| 64 x 8 KiB | 1 | 0.917 | 0.94 -> 1.03 | 0.944 | 0.97 -> 1.03 |\n| 64 x 8 KiB | 3 | 0.981 | 1.05 -> 1.07 | 0.981 | 1.07 -> 1.09 |\n| 64 x 8 KiB | 9 | 0.996 | 1.02 -> 1.03 | 0.998 | 1.03 -> 1.03 |\n\nLevel 1 + LDM, 300 frames of 1 MiB, cycles:\n\n| input | main | this PR | libzstd |\n|---|---:|---:|---:|\n| patterned | 605-607M | 523-527M | 566-661M |\n| random | 1252-1280M | 1162-1217M | 1074-1080M |\n\n`compare_ffi` level_1_fast_ldm, our speed / libzstd (main -> this PR):\n\n| target | high-entropy-1m | low-entropy-1m | small-10k-random |\n|---|---:|---:|---:|\n| x86_64 | 0.865 -> 0.913 | 0.895 -> 1.056 | 0.96 -> 0.99 |\n| i686 | 0.99 -> 1.08 | 1.087 -> 1.20 | 1.06 -> 1.12 |\n\nlevel_1_fast without LDM does not move on either target. Bucket prefetch\nin a first pass over the batch, as upstream does, measured slower here\nand is not included; so did forcing the two-segment dictionary count\ninline, which mispredicted more than the call it saved.\n\n## Testing\n\nTests, clippy and rustdoc for every target CI builds pass on x86_64; CI\nruns the full matrix.\n\nCloses #716\nPart of #708\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n* Added a benchmark for compressing multiple input samples with\ndictionaries and configurable compression settings.\n* The branch-profiling example now supports compressing input in\nindependent chunks and reports total frames and output size.\n\n* **Bug Fixes**\n* Improved dictionary handling when compression contexts are reused,\nreplaced, or cleared.\n* Added safeguards for compression tables, workspace reuse, and borrowed\ndictionary data.\n\n* **Performance**\n  * Improved compression, hashing, histogram counting, and memory reuse.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-04T08:55:11+02:00",
+          "tree_id": "9807e6cdb0260f061555d6758ddf7fc3656a134e",
+          "url": "https://github.com/structured-world/structured-zstd/commit/c743f3fea3415d0ad7249c7abc747c629bea40fa"
+        },
+        "date": 1796370330700,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "compress/level_22_btultra2/small-4k-log-lines/matrix/pure_rust",
+            "value": 0.041,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/small-4k-log-lines/matrix/pure_rust_raw_skip",
+            "value": 0.041,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/small-4k-log-lines/matrix/c_ffi",
+            "value": 0.065,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/decodecorpus-z000033/matrix/pure_rust",
+            "value": 120.137,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/decodecorpus-z000033/matrix/pure_rust_raw_skip",
+            "value": 120.163,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/decodecorpus-z000033/matrix/c_ffi",
+            "value": 154.253,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/low-entropy-1m/matrix/pure_rust",
+            "value": 0.419,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/low-entropy-1m/matrix/pure_rust_raw_skip",
+            "value": 0.423,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_22_btultra2/low-entropy-1m/matrix/c_ffi",
+            "value": 0.926,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/small-4k-log-lines/rust_stream/matrix/pure_rust",
+            "value": 0.001,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/small-4k-log-lines/rust_stream/matrix/c_ffi",
+            "value": 0.001,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/small-4k-log-lines/c_stream/matrix/pure_rust",
+            "value": 0.001,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/small-4k-log-lines/c_stream/matrix/c_ffi",
+            "value": 0.001,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/decodecorpus-z000033/rust_stream/matrix/pure_rust",
+            "value": 1.305,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/decodecorpus-z000033/rust_stream/matrix/c_ffi",
+            "value": 1.413,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/decodecorpus-z000033/c_stream/matrix/pure_rust",
+            "value": 1.325,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/decodecorpus-z000033/c_stream/matrix/c_ffi",
+            "value": 1.434,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/low-entropy-1m/rust_stream/matrix/pure_rust",
+            "value": 0.013,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/low-entropy-1m/rust_stream/matrix/c_ffi",
+            "value": 0.134,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/low-entropy-1m/c_stream/matrix/pure_rust",
+            "value": 0.013,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_22_btultra2/low-entropy-1m/c_stream/matrix/c_ffi",
+            "value": 0.134,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/small-4k-log-lines/matrix/pure_rust",
+            "value": 0.004,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/small-4k-log-lines/matrix/pure_rust_raw_skip",
+            "value": 0.004,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/small-4k-log-lines/matrix/c_ffi",
+            "value": 0.005,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/decodecorpus-z000033/matrix/pure_rust",
+            "value": 5.613,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/decodecorpus-z000033/matrix/pure_rust_raw_skip",
+            "value": 5.638,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/decodecorpus-z000033/matrix/c_ffi",
+            "value": 5.982,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/low-entropy-1m/matrix/pure_rust",
+            "value": 0.076,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/low-entropy-1m/matrix/pure_rust_raw_skip",
+            "value": 0.079,
+            "unit": "ms"
+          },
+          {
+            "name": "compress/level_3_dfast/low-entropy-1m/matrix/c_ffi",
+            "value": 0.191,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/small-4k-log-lines/rust_stream/matrix/pure_rust",
+            "value": 0.001,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/small-4k-log-lines/rust_stream/matrix/c_ffi",
+            "value": 0.002,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/small-4k-log-lines/c_stream/matrix/pure_rust",
+            "value": 0.001,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/small-4k-log-lines/c_stream/matrix/c_ffi",
+            "value": 0.002,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/decodecorpus-z000033/rust_stream/matrix/pure_rust",
+            "value": 1.12,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/decodecorpus-z000033/rust_stream/matrix/c_ffi",
+            "value": 1.221,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/decodecorpus-z000033/c_stream/matrix/pure_rust",
+            "value": 1.118,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/decodecorpus-z000033/c_stream/matrix/c_ffi",
+            "value": 1.222,
+            "unit": "ms"
+          },
+          {
+            "name": "decompress/level_3_dfast/low-entropy-1m/rust_stream/matrix/pure_rust",
+            "value": 0.018,
             "unit": "ms"
           },
           {
