@@ -1058,10 +1058,14 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                 // data.len()`. Both indices are in bounds, so the raw
                 // single-byte loads replace bounds-checked indexing on
                 // the hot backward-extension path. `base == data.as_ptr()`.
-                if new_ip > anchor
-                    && match0 > window_low as usize
-                    && unsafe { *base.at(new_ip - 1) == base.cand_byte(match0 - 1) }
-                {
+                // Neither bound can fail, so neither is tested (upstream zstd
+                // `zstd_fast.c:273` reads `ip0[-1] == match0[-1]` outright):
+                // `ip2` stands at least two past `ip0 >= anchor`, and a valid
+                // repcode reaches back no further than `ip0 - window_low` at
+                // the block's start (the prologue zeroes one that does) or
+                // than the start of a match already inside the window.
+                debug_assert!(new_ip > anchor && match0 > window_low as usize);
+                if unsafe { *base.at(new_ip - 1) == base.cand_byte(match0 - 1) } {
                     new_ip -= 1;
                     match0 -= 1;
                     m_len += 1;
@@ -1286,8 +1290,9 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             // both single-byte loads are in bounds. Raw loads replace
             // bounds-checked indexing on the hot backward-extension loop.
             // `base == data.as_ptr()`.
-            while match_ip > anchor
-                && match_pos > window_low as usize
+            // The two bounds as one test, as upstream zstd joins them with `&`
+            // (`zstd_fast.c:382`): one branch per step instead of two.
+            while ((match_ip > anchor) & (match_pos > window_low as usize))
                 && unsafe { *base.at(match_ip - 1) == base.cand_byte(match_pos - 1) }
             {
                 match_ip -= 1;
