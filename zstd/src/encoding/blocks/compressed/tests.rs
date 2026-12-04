@@ -2078,7 +2078,10 @@ fn sequence_codes_ride_in_their_lengths_without_touching_them() {
             ml,
             off_base: u32::MAX,
         };
-        seq.set_codes(ll_code, ll_bits, ml_code, ml_bits);
+        seq.set_codes(
+            u32::from(ll_code) | (ll_bits as u32) << 8,
+            u32::from(ml_code) | (ml_bits as u32) << 8,
+        );
         assert_eq!(
             (seq.ll_code(), seq.ll_bits(), seq.ml_code(), seq.ml_bits()),
             (ll_code, ll_bits, ml_code, ml_bits)

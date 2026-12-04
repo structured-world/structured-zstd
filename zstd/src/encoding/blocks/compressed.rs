@@ -500,39 +500,43 @@ struct RawSequence {
 }
 
 /// Where the literal-length code starts in `ll`; its extra-bit width follows
-/// six bits higher.
+/// eight bits higher.
 const LL_CODE_SHIFT: u32 = 17;
 /// Where the match-length code starts in `ml`; its width follows likewise.
 const ML_CODE_SHIFT: u32 = 18;
 
 impl RawSequence {
-    /// Stores each length's code and extra-bit width above the length.
+    /// Stores each length's code and extra-bit width above the length, each
+    /// given as `code | bits << 8`, the form the code tables hold, so a short
+    /// length's pair goes in with one shift. A code is below 64 and a width
+    /// below 32, so the pair takes 13 bits: 17 + 13 and 18 + 13 fit 32.
     #[inline(always)]
-    fn set_codes(&mut self, ll_code: u8, ll_bits: usize, ml_code: u8, ml_bits: usize) {
-        debug_assert!(ll_code < 64 && ml_code < 64 && ll_bits < 32 && ml_bits < 32);
+    fn set_codes(&mut self, ll_code_bits: u32, ml_code_bits: u32) {
+        debug_assert!(ll_code_bits & 0xFF < 64 && ll_code_bits >> 8 < 32);
+        debug_assert!(ml_code_bits & 0xFF < 64 && ml_code_bits >> 8 < 32);
         debug_assert!(self.ll >> LL_CODE_SHIFT == 0 && self.ml >> ML_CODE_SHIFT == 0);
-        self.ll |= (ll_code as u32 | (ll_bits as u32) << 6) << LL_CODE_SHIFT;
-        self.ml |= (ml_code as u32 | (ml_bits as u32) << 6) << ML_CODE_SHIFT;
+        self.ll |= ll_code_bits << LL_CODE_SHIFT;
+        self.ml |= ml_code_bits << ML_CODE_SHIFT;
     }
 
     #[inline(always)]
     fn ll_code(&self) -> u8 {
-        (self.ll >> LL_CODE_SHIFT & 63) as u8
+        (self.ll >> LL_CODE_SHIFT) as u8
     }
 
     #[inline(always)]
     fn ll_bits(&self) -> usize {
-        (self.ll >> (LL_CODE_SHIFT + 6)) as usize
+        (self.ll >> (LL_CODE_SHIFT + 8)) as usize
     }
 
     #[inline(always)]
     fn ml_code(&self) -> u8 {
-        (self.ml >> ML_CODE_SHIFT & 63) as u8
+        (self.ml >> ML_CODE_SHIFT) as u8
     }
 
     #[inline(always)]
     fn ml_bits(&self) -> usize {
-        (self.ml >> (ML_CODE_SHIFT + 6)) as usize
+        (self.ml >> (ML_CODE_SHIFT + 8)) as usize
     }
 
     /// The offset code, which is also its extra-bit width (upstream's
@@ -2340,10 +2344,11 @@ fn code_sequence<const OFFSETS_CODED: bool>(
         seq.off_base = off_base;
         off_base
     };
-    let (ll_code, _, ll_bits) = encode_literal_length(seq.ll);
-    let (ml_code, _, ml_bits) = encode_match_len(seq.ml);
+    let ll_code_bits = literal_length_code_bits(seq.ll);
+    let ml_code_bits = match_length_code_bits(seq.ml);
+    let (ll_code, ml_code) = (ll_code_bits as u8, ml_code_bits as u8);
     let (of_code, _, _) = encode_offset(off_base);
-    seq.set_codes(ll_code, ll_bits, ml_code, ml_bits);
+    seq.set_codes(ll_code_bits, ml_code_bits);
     debug_assert!(
         usize::from(ll_code.max(ml_code).max(of_code)) < SEQUENCE_CODE_SLOTS,
         "the code functions stay inside their alphabets",
@@ -3574,6 +3579,37 @@ pub(crate) fn encode_literal_length(len: u32) -> (u8, u32, usize) {
         ((log + LL_DELTA_CODE) as u8, log as usize)
     };
     (code, len & ((1u32 << bits) - 1), bits)
+}
+
+/// A literal length's code and extra-bit width as `code | bits << 8`, the
+/// form [`RawSequence::set_codes`] stores: a table load below 64, as
+/// [`encode_literal_length`] derives them.
+#[inline(always)]
+fn literal_length_code_bits(len: u32) -> u32 {
+    if len < 64 {
+        u32::from(LL_CODE_BITS[len as usize])
+    } else {
+        // RFC 8878 3.1.1.3.2.1.1: literal-length code 35 is the last.
+        assert!(len < 131_072, "literal length out of encodable range");
+        let log = len.ilog2();
+        (log + LL_DELTA_CODE) | log << 8
+    }
+}
+
+/// [`literal_length_code_bits`] for a match length, keyed on `len - 3` as
+/// [`encode_match_len`] keys it.
+#[inline(always)]
+fn match_length_code_bits(len: u32) -> u32 {
+    debug_assert!(len >= 3, "match length {len} out of encodable range");
+    let base = len - 3;
+    if base < 128 {
+        u32::from(ML_CODE_BITS[base as usize])
+    } else {
+        // RFC 8878 3.1.1.3.2.1.1: match-length code 52 is the last.
+        assert!(base < 131_072, "match length out of encodable range");
+        let log = base.ilog2();
+        (log + ML_DELTA_CODE) | log << 8
+    }
 }
 
 /// Split a match length into its FSE symbol, the extra bits to append, and how
