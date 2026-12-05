@@ -939,7 +939,9 @@ fn collect_block_sequences<M: Matcher, K: EncodeTier>(
             // A coded block must be read as one (`fill_and_count`).
             debug_assert!(!scan_codes || code_offsets);
             let sink_codes = code_offsets && !scan_codes;
-            builtin_block_sequences::<K>(driver, &mut tail, sequences, sink_codes, &mut hist);
+            if !(scan_codes && fast_block_sequences::<K>(driver, &mut tail, sequences)) {
+                builtin_block_sequences::<K>(driver, &mut tail, sequences, sink_codes, &mut hist);
+            }
             if scan_codes {
                 let [rep0, rep1] = driver.fast_repeat_offsets();
                 hist[0] = rep0;
@@ -1002,6 +1004,76 @@ fn builtin_block_sequences<K: EncodeTier>(
     driver.start_matching_with::<K>(move |seq| {
         record_builtin_sequence(seq, tail, sequences, code_offsets, hist)
     });
+}
+
+/// The block's Fast scan stored straight into `sequences` through a cursor the
+/// scan keeps, as upstream's `ZSTD_storeSeq` advances `seqStore->sequences`,
+/// and whether it ran ([`MatchGeneratorDriver::fast_scan_block`]). The scan
+/// reports wire offsets, stored as they come.
+///
+/// [`MatchGeneratorDriver::fast_scan_block`]: crate::encoding::match_generator::MatchGeneratorDriver::fast_scan_block
+fn fast_block_sequences<K: EncodeTier>(
+    driver: &mut crate::encoding::match_generator::MatchGeneratorDriver,
+    tail: &mut usize,
+    sequences: &mut RegionVec<RawSequence>,
+) -> bool {
+    let start = sequences.as_mut_ptr();
+    let filled = sequences.len();
+    // SAFETY: `filled` and the capacity bound the buffer.
+    let mut cursor = SequenceCursor {
+        next: unsafe { start.add(filled) },
+        tail: 0,
+        #[cfg(debug_assertions)]
+        end: unsafe { start.add(sequences.capacity()) },
+    };
+    if !driver.fast_scan_block::<K>(&mut cursor) {
+        return false;
+    }
+    // SAFETY: the cursor wrote every value from `start` up to where it stands,
+    // within the capacity (`SequenceCursor::triple`).
+    unsafe {
+        let len = cursor.next.offset_from(start) as usize;
+        sequences.set_len(len);
+    }
+    *tail += cursor.tail;
+    true
+}
+
+/// Where the Fast scan writes its next sequence, in the block's sequence
+/// buffer, and the block's trailing literals once it reports them.
+struct SequenceCursor {
+    next: *mut RawSequence,
+    tail: usize,
+    #[cfg(debug_assertions)]
+    end: *mut RawSequence,
+}
+
+impl crate::encoding::simple::fast_kernel::kernel::FastSink for SequenceCursor {
+    #[inline(always)]
+    fn triple(&mut self, literal_len: usize, off_base: usize, match_len: usize) {
+        debug_assert_eq!(self.tail, 0, "literals reported before a sequence");
+        debug_assert!((literal_len | match_len | off_base) <= u32::MAX as usize);
+        #[cfg(debug_assertions)]
+        assert!(self.next < self.end, "the sequence buffer is full");
+        // SAFETY: the buffer holds `max_sequences` of the largest block at the
+        // frame's sequence floor (`LevelParams::sequence_floor`), and every
+        // sequence of the built-in matcher covers at least that many bytes of
+        // the block (checked after the search in debug builds), so the cursor
+        // stays inside it.
+        unsafe {
+            self.next.write(RawSequence {
+                ll: literal_len as u32,
+                ml: match_len as u32,
+                off_base: off_base as u32,
+            });
+            self.next = self.next.add(1);
+        }
+    }
+
+    #[inline(always)]
+    fn literals(&mut self, len: usize) {
+        self.tail += len;
+    }
 }
 
 /// [`record_sequence`] for the built-in matcher, whose reports need no

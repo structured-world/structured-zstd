@@ -495,6 +495,34 @@ unsafe fn match_found<const USE_CMOV: bool, W: ScanWindow>(
     }
 }
 
+/// Where a Fast scan stores its sequences, upstream's `ZSTD_storeSeq` target.
+/// The block encoder hands the scans a cursor into its sequence buffer, so a
+/// store is a write and an advance; any closure taking [`Sequence`]s is a sink
+/// as well.
+pub(crate) trait FastSink {
+    /// One sequence: `literal_len` literals, then `match_len` bytes matched at
+    /// the wire offset `off_base` (RFC 8878 3.1.1.5).
+    fn triple(&mut self, literal_len: usize, off_base: usize, match_len: usize);
+    /// The block's trailing literals, reported once, after its last sequence.
+    fn literals(&mut self, len: usize);
+}
+
+impl<F: FnMut(Sequence)> FastSink for F {
+    #[inline(always)]
+    fn triple(&mut self, literal_len: usize, off_base: usize, match_len: usize) {
+        self(Sequence::Triple {
+            literal_len,
+            offset: off_base,
+            match_len,
+        })
+    }
+
+    #[inline(always)]
+    fn literals(&mut self, len: usize) {
+        self(Sequence::Literals { len })
+    }
+}
+
 /// Output of [`compress_block_fast`]: the decoder's first two repeat
 /// offsets once the block's sequences are applied, plus the number of literal
 /// bytes left at the tail (the caller emits these as a trailing
@@ -533,8 +561,7 @@ pub(crate) struct FastBlockResult {
 ///   Returned in `FastBlockResult.rep` as they stand after it.
 /// - `step_size`: upstream zstd `stepSize = targetLength + !(targetLength) + 1`
 ///   (min 2). Drives the initial step in the 4-cursor skip schedule.
-/// - `handle_sequence`: closure that the kernel invokes once per
-///   emitted `Sequence` — equivalent to upstream zstd's `ZSTD_storeSeq`.
+/// - `sink`: where each sequence is stored, upstream zstd's `ZSTD_storeSeq`.
 ///
 /// # Preconditions / algorithm invariants
 ///
@@ -660,7 +687,7 @@ pub(crate) fn compress_block_fast<const MLS: u32, const USE_CMOV: bool, const TA
     hash_table: &mut FastHashTable,
     rep: [u32; 2],
     step_size: usize,
-    handle_sequence: impl FnMut(Sequence),
+    sink: &mut impl FastSink,
 ) -> FastBlockResult {
     // Every read lies at or past the window floor, so none reaches before
     // `data` when the floor is past `origin`.
@@ -684,7 +711,7 @@ pub(crate) fn compress_block_fast<const MLS: u32, const USE_CMOV: bool, const TA
         hash_table,
         rep,
         step_size,
-        handle_sequence,
+        sink,
     )
 }
 
@@ -713,7 +740,7 @@ pub(crate) fn compress_block_fast_split<
     hash_table: &mut FastHashTable,
     rep: [u32; 2],
     step_size: usize,
-    handle_sequence: impl FnMut(Sequence),
+    sink: &mut impl FastSink,
 ) -> FastBlockResult {
     // `dict` is the dictionary's `dict_len` bytes and the input's first ones
     // after them (`SEAM_PAD`, or the whole input when it is shorter): every
@@ -751,7 +778,7 @@ pub(crate) fn compress_block_fast_split<
         hash_table,
         rep,
         step_size,
-        handle_sequence,
+        sink,
     )
 }
 
@@ -767,7 +794,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
     hash_table: &mut FastHashTable,
     rep: [u32; 2],
     step_size: usize,
-    mut handle_sequence: impl FnMut(Sequence),
+    sink: &mut impl FastSink,
 ) -> FastBlockResult {
     // Everything below counts in upstream's index: a position of the window
     // plus the table's bias, so what earlier frames stored lies under the floor
@@ -1319,11 +1346,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         // hit lies past the anchor (the probe sits two bytes in and steps back
         // at most one), so its repeat 1 names `rep[0]`.
         debug_assert!(!is_rep || match_ip > anchor);
-        handle_sequence(Sequence::Triple {
-            literal_len: match_ip - anchor,
-            offset: off_base,
-            match_len: m_len,
-        });
+        sink.triple(match_ip - anchor, off_base, m_len);
 
         ip0 = match_ip + m_len;
         anchor = ip0;
@@ -1391,11 +1414,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                 // `anchor == ip0`, set by the emit before it. Repeat 1 after
                 // no literals names `rep[1]`, the offset matched here.
                 debug_assert_eq!(anchor, ip0);
-                handle_sequence(Sequence::Triple {
-                    literal_len: 0,
-                    offset: 1,
-                    match_len: r_len,
-                });
+                sink.triple(0, 1, r_len);
 
                 ip0 += r_len;
                 anchor = ip0;
@@ -1469,7 +1488,7 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
     dict_end: u32,
     rep: [u32; 2],
     step_size: usize,
-    mut handle_sequence: impl FnMut(Sequence),
+    sink: &mut impl FastSink,
 ) -> FastBlockResult {
     assert!(
         block_start <= data.len(),
@@ -1712,11 +1731,7 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
         // past the probe, so its repeat 1 names `rep[0]`.
         debug_assert!(m.lit_end >= anchor);
         debug_assert!(m.off_base != 1 || m.lit_end > anchor);
-        handle_sequence(Sequence::Triple {
-            literal_len: m.lit_end - anchor,
-            offset: m.off_base,
-            match_len: m.m_len,
-        });
+        sink.triple(m.lit_end - anchor, m.off_base, m.m_len);
         ip0 = m.lit_end + m.m_len;
         anchor = ip0;
 
@@ -1749,11 +1764,7 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
                 // The emit before this loop set `anchor = ip0`. Repeat 1 after no
                 // literals names `rep[1]`, the offset matched here.
                 debug_assert_eq!(anchor, ip0);
-                handle_sequence(Sequence::Triple {
-                    literal_len: 0,
-                    offset: 1,
-                    match_len: r_len,
-                });
+                sink.triple(0, 1, r_len);
                 ip0 += r_len;
                 anchor = ip0;
             }
@@ -1873,7 +1884,7 @@ fn compress_block_fast_dict_borrowed_impl<
     bounds: PrefixBounds,
     rep: [u32; 2],
     step_size: usize,
-    mut handle_sequence: impl FnMut(Sequence),
+    sink: &mut impl FastSink,
     cpl: C,
 ) -> FastBlockResult {
     assert!(
@@ -2279,11 +2290,7 @@ fn compress_block_fast_dict_borrowed_impl<
         // past the probe, so its repeat 1 names `rep[0]`.
         debug_assert!(m.lit_end >= anchor);
         debug_assert!(m.off_base != 1 || m.lit_end > anchor);
-        handle_sequence(Sequence::Triple {
-            literal_len: m.lit_end - anchor,
-            offset: m.off_base,
-            match_len: m.m_len,
-        });
+        sink.triple(m.lit_end - anchor, m.off_base, m.m_len);
         ip0 = m.lit_end + m.m_len;
         anchor = ip0;
 
@@ -2336,11 +2343,7 @@ fn compress_block_fast_dict_borrowed_impl<
                 // The emit before this loop set `anchor = ip0`. Repeat 1 after no
                 // literals names `rep[1]`, the offset matched here.
                 debug_assert_eq!(anchor, ip0);
-                handle_sequence(Sequence::Triple {
-                    literal_len: 0,
-                    offset: 1,
-                    match_len: r_len,
-                });
+                sink.triple(0, 1, r_len);
                 ip0 += r_len;
                 anchor = ip0;
             }
@@ -2376,7 +2379,7 @@ macro_rules! fast_dict_borrowed_wrapper {
             bounds: PrefixBounds,
             rep: [u32; 2],
             step_size: usize,
-            handle_sequence: impl FnMut(Sequence),
+            sink: &mut impl FastSink,
         ) -> FastBlockResult {
             compress_block_fast_dict_borrowed_impl::<MLS, USE_CMOV, _>(
                 inp,
@@ -2388,7 +2391,7 @@ macro_rules! fast_dict_borrowed_wrapper {
                 bounds,
                 rep,
                 step_size,
-                handle_sequence,
+                sink,
                 // SAFETY: only invoked from within this `#[target_feature]`
                 // umbrella, so the tier's CPU features are guaranteed present.
                 |l, r, m| unsafe { $cpl(l, r, m) },
@@ -2447,6 +2450,7 @@ pub(crate) fn compress_block_fast_dict_borrowed<
     K: crate::encoding::fastpath::EncodeTier,
     const MLS: u32,
     const USE_CMOV: bool,
+    S: FastSink,
 >(
     inp: &[u8],
     dict: &[u8],
@@ -2457,7 +2461,7 @@ pub(crate) fn compress_block_fast_dict_borrowed<
     bounds: PrefixBounds,
     rep: [u32; 2],
     step_size: usize,
-    handle_sequence: impl FnMut(Sequence),
+    sink: &mut S,
 ) -> FastBlockResult {
     // Used by the per-tier match arms below; on a target with no SIMD tier
     // (e.g. wasm32 without simd128) only the scalar fallback compiles and the
@@ -2470,7 +2474,7 @@ pub(crate) fn compress_block_fast_dict_borrowed<
                   dict: &[u8],
                   main_table: &mut FastHashTable,
                   dict_table: &FastHashTable,
-                  handle_sequence: &mut dyn FnMut(Sequence)|
+                  sink: &mut S|
      -> FastBlockResult {
         compress_block_fast_dict_borrowed_impl::<MLS, USE_CMOV, _>(
             inp,
@@ -2482,7 +2486,7 @@ pub(crate) fn compress_block_fast_dict_borrowed<
             bounds,
             rep,
             step_size,
-            handle_sequence,
+            sink,
             // SAFETY: `count_forward` is a safe word-at-a-time count; the
             // pointer/length contract is identical to the SIMD tiers.
             |l, r, m| unsafe { count_forward(l, r, l.add(m)) },
@@ -2503,7 +2507,7 @@ pub(crate) fn compress_block_fast_dict_borrowed<
                     bounds,
                     rep,
                     step_size,
-                    handle_sequence,
+                    sink,
                 )
             },
             #[cfg(feature = "kernel-sse")]
@@ -2518,13 +2522,10 @@ pub(crate) fn compress_block_fast_dict_borrowed<
                     bounds,
                     rep,
                     step_size,
-                    handle_sequence,
+                    sink,
                 )
             },
-            FastpathKernel::Scalar => {
-                let mut hs = handle_sequence;
-                scalar(inp, dict, main_table, dict_table, &mut hs)
-            },
+            FastpathKernel::Scalar => scalar(inp, dict, main_table, dict_table, sink),
         })
     }
     #[cfg(all(
@@ -2545,13 +2546,10 @@ pub(crate) fn compress_block_fast_dict_borrowed<
                     bounds,
                     rep,
                     step_size,
-                    handle_sequence,
+                    sink,
                 )
             },
-            FastpathKernel::Scalar => {
-                let mut hs = handle_sequence;
-                scalar(inp, dict, main_table, dict_table, &mut hs)
-            },
+            FastpathKernel::Scalar => scalar(inp, dict, main_table, dict_table, sink),
         })
     }
     #[cfg(all(
@@ -2572,13 +2570,10 @@ pub(crate) fn compress_block_fast_dict_borrowed<
                     bounds,
                     rep,
                     step_size,
-                    handle_sequence,
+                    sink,
                 )
             },
-            FastpathKernel::Scalar => {
-                let mut hs = handle_sequence;
-                scalar(inp, dict, main_table, dict_table, &mut hs)
-            },
+            FastpathKernel::Scalar => scalar(inp, dict, main_table, dict_table, sink),
         })
     }
     #[cfg(not(any(
@@ -2596,8 +2591,7 @@ pub(crate) fn compress_block_fast_dict_borrowed<
         )
     )))]
     {
-        let mut hs = handle_sequence;
-        scalar(inp, dict, main_table, dict_table, &mut hs)
+        scalar(inp, dict, main_table, dict_table, sink)
     }
 }
 

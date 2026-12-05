@@ -667,7 +667,7 @@ fn borrowed_dict_kernel_reconstructs_via_dual_base() {
     let mut rep = [0, 0];
     let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
 
-    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false>(
+    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false, _>(
         &inp,
         &dict,
         0,
@@ -785,7 +785,7 @@ fn split_window_scan_takes_the_joined_scan_parse() {
                 &mut joined_table,
                 rep,
                 step,
-                |s| joined_seqs.push(s),
+                &mut |s| joined_seqs.push(s),
             );
             split_table.clone_from(&table);
             let mut split_seqs = Vec::new();
@@ -800,7 +800,7 @@ fn split_window_scan_takes_the_joined_scan_parse() {
                 &mut split_table,
                 rep,
                 step,
-                |s| split_seqs.push(s),
+                &mut |s| split_seqs.push(s),
             );
             let what = alloc::format!("mls {MLS} cmov {CMOV} bias {bias} step {step}");
             assert!(
@@ -862,7 +862,7 @@ fn borrowed_dict_kernel_takes_a_repcode_whose_candidate_is_in_the_dictionary() {
     let mut rep = [offset_1, 0];
     let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
 
-    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false>(
+    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false, _>(
         &inp,
         &dict,
         0,
@@ -932,7 +932,7 @@ fn borrowed_dict_kernel_rejects_a_short_repcode_in_the_dictionary_tail() {
     let mut rep = [3, 0];
     let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
 
-    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false>(
+    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false, _>(
         &inp,
         &dict,
         0,
@@ -999,7 +999,7 @@ fn borrowed_dict_kernel_finds_a_match_starting_in_the_dictionary_tail() {
     let mut rep = [0, 0];
     let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
 
-    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false>(
+    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false, _>(
         &inp,
         &dict,
         0,

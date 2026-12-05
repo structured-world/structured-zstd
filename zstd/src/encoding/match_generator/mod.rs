@@ -2647,6 +2647,40 @@ impl MatchGeneratorDriver {
         }
     }
 
+    /// The block's Fast scan into `sink`, as [`Self::start_matching_with`]
+    /// runs it, and whether it ran: not when the frame's search is another
+    /// backend's, or a sequence producer or long-distance matcher stands in for
+    /// the scan. Then nothing is consumed and the caller takes the general path.
+    pub(crate) fn fast_scan_block<K: EncodeTier>(
+        &mut self,
+        sink: &mut impl crate::encoding::simple::fast_kernel::kernel::FastSink,
+    ) -> bool {
+        #[cfg(feature = "ldm")]
+        if self.ldm.is_some() {
+            return false;
+        }
+        if self.borrowed_pending.is_some() {
+            if self.active_backend() != super::strategy::BackendTag::Simple {
+                return false;
+            }
+            let Some((block_start, block_end)) = self.borrowed_pending.take() else {
+                unreachable!("tested above");
+            };
+            let m = self.simple_mut();
+            if m.dict_is_attached() {
+                m.start_matching_borrowed_dict::<K>(block_start, block_end, sink);
+            } else {
+                m.start_matching_borrowed(block_start, block_end, sink);
+            }
+            return true;
+        }
+        if self.producer.is_some() || self.search != super::strategy::SearchMethod::Fast {
+            return false;
+        }
+        self.simple_mut().start_matching(sink);
+        true
+    }
+
     /// [`Matcher::start_matching`] compiled for the kernel tier `K`, the one
     /// the encoder chose for the frame. Nothing below asks for a tier.
     pub(crate) fn start_matching_with<K: EncodeTier>(

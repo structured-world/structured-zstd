@@ -1,4 +1,5 @@
 use super::*;
+use crate::encoding::Sequence;
 use crate::encoding::workspace::{Workspace, no_trailing};
 use alloc::vec::Vec;
 
@@ -186,9 +187,9 @@ fn borrowed_window_matches_owned_sequence_stream() {
     let mut owned = FastKernelMatcher::with_params(15, 12, 5, 2);
     let mut owned_seqs: Vec<Sequence> = Vec::new();
     owned.commit_input(&whole[..split]);
-    owned.start_matching(|seq| owned_seqs.push(seq));
+    owned.start_matching(&mut |seq| owned_seqs.push(seq));
     owned.commit_input(&whole[split..]);
-    owned.start_matching(|seq| owned_seqs.push(seq));
+    owned.start_matching(&mut |seq| owned_seqs.push(seq));
 
     // Borrowed path: same bytes, scanned in place by block range.
     let mut borrowed = FastKernelMatcher::with_params(15, 12, 5, 2);
@@ -196,8 +197,8 @@ fn borrowed_window_matches_owned_sequence_stream() {
     // SAFETY: `whole` outlives both scans below; `borrowed` is dropped
     // at end of scope before `whole`, so the window never dangles.
     unsafe { borrowed.set_borrowed_window(&whole) };
-    borrowed.start_matching_borrowed(0, split, |seq| borrowed_seqs.push(seq));
-    borrowed.start_matching_borrowed(split, whole.len(), |seq| borrowed_seqs.push(seq));
+    borrowed.start_matching_borrowed(0, split, &mut |seq| borrowed_seqs.push(seq));
+    borrowed.start_matching_borrowed(split, whole.len(), &mut |seq| borrowed_seqs.push(seq));
 
     assert_eq!(
         owned_seqs, borrowed_seqs,
@@ -396,7 +397,7 @@ fn accept_then_start_matching_emits_match_for_repeated_run() {
     let mut emitted_match_lens: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
     let mut emitted_literal_byte_count: usize = 0;
     let mut tail_byte_count: usize = 0;
-    m.start_matching(|seq| match seq {
+    m.start_matching(&mut |seq| match seq {
         Sequence::Triple {
             literal_len,
             offset: _,
@@ -491,13 +492,13 @@ fn cross_block_match_finds_first_block_payload() {
 
     // Block 1 — drain emissions, ignore.
     m.commit_input(block1.clone());
-    m.start_matching(|_seq| {});
+    m.start_matching(&mut |_seq| {});
 
     // Block 2 — capture emissions.
     m.commit_input(block2.clone());
     let mut max_match: usize = 0;
     let mut saw_cross_block = false;
-    m.start_matching(|seq| {
+    m.start_matching(&mut |seq| {
         if let Sequence::Triple {
             offset, match_len, ..
         } = seq
@@ -562,7 +563,7 @@ fn skip_matching_with_false_hint_populates_hashes_for_dict_priming() {
     m.commit_input(block2.clone());
 
     let mut saw_cross_block = false;
-    m.start_matching(|seq| {
+    m.start_matching(&mut |seq| {
         if let Sequence::Triple { offset, .. } = seq
             && offset >= block2.len()
         {
@@ -598,7 +599,7 @@ fn skip_matching_with_none_hint_skips_hash_population() {
     m.commit_input(block2.clone());
 
     let mut saw_cross_block = false;
-    m.start_matching(|seq| {
+    m.start_matching(&mut |seq| {
         if let Sequence::Triple { offset, .. } = seq
             && offset >= block2.len()
         {
@@ -875,7 +876,7 @@ fn branch_probe_finds_repeats_at_every_hash_width() {
         let mut m = FastKernelMatcher::with_params(20, 14, mls, 2);
         m.commit_input(block.clone());
         let mut longest = 0;
-        m.start_matching(|seq| {
+        m.start_matching(&mut |seq| {
             if let Sequence::Triple { match_len, .. } = seq {
                 longest = longest.max(match_len);
             }
@@ -1113,7 +1114,7 @@ fn rep_tracks_last_explicit_offset_reported_as_offset_plus_three() {
     m.commit_input(data.clone());
 
     let mut emitted_offsets: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
-    m.start_matching(|seq| {
+    m.start_matching(&mut |seq| {
         if let Sequence::Triple {
             offset, match_len, ..
         } = seq
@@ -1321,7 +1322,7 @@ fn scan_codes_a_repcode_hit_against_the_repeat_offsets_set_before_it() {
         }
         m.commit_input(&data[32..]);
         let mut first = None;
-        m.start_matching(|seq| {
+        m.start_matching(&mut |seq| {
             if let Sequence::Triple {
                 literal_len,
                 offset,
@@ -1375,7 +1376,7 @@ fn commit_evicts_more_aggressively_when_block_larger_than_window() {
     // Window + block MUST stay within 2× max_window_size (the documented
     // invariant). Pre-fix it jumped to 256 + 400 = 656 = 2.56× — bound
     // violated.
-    m.start_matching(|_| {});
+    m.start_matching(&mut |_| {});
     let real_total = m.committed_len();
     assert!(
         real_total <= m.max_window_size * 2,
@@ -1415,7 +1416,7 @@ fn start_matching_enforces_max_window_size_offset_bound() {
     // populates the hash table at positions 0..200.
     let block1: alloc::vec::Vec<u8> = (0..200u8).map(|i| 0x30 + (i % 64)).collect();
     m.commit_input(block1.clone());
-    m.start_matching(|_| {});
+    m.start_matching(&mut |_| {});
 
     // Block 2: 200 bytes that RE-USE block1's content from
     // position 0 onwards. Without the sliding floor, the
@@ -1426,7 +1427,7 @@ fn start_matching_enforces_max_window_size_offset_bound() {
 
     let mut max_emitted_offset = 0usize;
     let mut emitted_match_count = 0usize;
-    m.start_matching(|seq| {
+    m.start_matching(&mut |seq| {
         if let Sequence::Triple {
             offset, match_len, ..
         } = seq
@@ -1496,7 +1497,7 @@ fn start_matching_caps_offsets_at_window_log_not_inflated_max() {
     // with zero emittable matches.
     let dict: alloc::vec::Vec<u8> = (0..200u8).map(|i| 0x40 + (i % 4)).collect();
     m.commit_input(dict.clone());
-    m.start_matching(|_| {}); // populate hash table from dict
+    m.start_matching(&mut |_| {}); // populate hash table from dict
     m.max_window_size = m.max_window_size.saturating_add(200);
 
     // Add a block whose first 100 bytes match dict[0..100].
@@ -1509,7 +1510,7 @@ fn start_matching_caps_offsets_at_window_log_not_inflated_max() {
 
     let mut max_emitted_offset = 0usize;
     let mut emitted_match_count = 0usize;
-    m.start_matching(|seq| {
+    m.start_matching(&mut |seq| {
         if let Sequence::Triple {
             offset, match_len, ..
         } = seq
@@ -1576,7 +1577,7 @@ fn block_zero_prologue_preserves_default_rep_offset_one() {
 
     let mut first_literals_len: Option<usize> = None;
     let mut first_offset: Option<usize> = None;
-    m.start_matching(|seq| {
+    m.start_matching(&mut |seq| {
         if first_literals_len.is_some() {
             return;
         }

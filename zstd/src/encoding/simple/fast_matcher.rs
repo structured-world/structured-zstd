@@ -48,7 +48,6 @@
 //!   block the encoder writes raw, which the decoder never sees, does not
 //!   leave it behind.
 
-use crate::encoding::Sequence;
 use crate::encoding::dict_attach::DictAttach;
 use crate::encoding::match_table::storage::{FAST_HISTORY_LIMIT, MAX_PRIMED_WINDOW_SIZE};
 use crate::encoding::workspace::HistoryBuf;
@@ -57,7 +56,7 @@ use super::fast_kernel::hash_table::{
     FastHashTable, TAG_BITS, TAGGED_POSITION_LIMIT, hash_ptr_raw,
 };
 use super::fast_kernel::kernel::compress_block_fast;
-use super::fast_kernel::kernel::{DICT_TAG_BITS, DICT_TAG_MASK};
+use super::fast_kernel::kernel::{DICT_TAG_BITS, DICT_TAG_MASK, FastSink};
 
 /// Upstream zstd `ZSTD_defaultCParameters[level=1][srcSize > 256 KiB][Fast]`
 /// constants. Kept for a driver's initial-state Fast matcher (which runs
@@ -1229,9 +1228,8 @@ impl FastKernelMatcher {
     }
 
     /// Process the pending block with the upstream zstd-shape kernel,
-    /// streaming `Sequence::Triple` emissions to `handle_sequence`
-    /// and emitting a terminal `Sequence::Literals` if any tail
-    /// remained after the last match.
+    /// storing its sequences in `sink` and then the block's trailing
+    /// literals, if any remained after the last match.
     ///
     /// The MLS const-generic is dispatched at runtime against the
     /// hash table's `mls` (4..=8). Each arm monomorphises a separate
@@ -1240,7 +1238,7 @@ impl FastKernelMatcher {
     /// `_ =>` arm is unreachable because `validate_params` in
     /// [`FastHashTable::new`] rejects mls outside 4..=8 at
     /// construction.
-    pub(crate) fn start_matching(&mut self, handle_sequence: impl FnMut(Sequence)) {
+    pub(crate) fn start_matching(&mut self, sink: &mut impl FastSink) {
         // Owned scan path. A borrowed one-shot window (set via
         // `set_borrowed_window`) is mutually exclusive with this path:
         // a committed block lives in `self.history` and `block_start`
@@ -1359,7 +1357,7 @@ impl FastKernelMatcher {
                 step_size,
                 mls,
                 use_cmov,
-                handle_sequence,
+                sink,
             )
         } else {
             // Owned scan reads `self.history` directly (the guard above
@@ -1385,7 +1383,7 @@ impl FastKernelMatcher {
                 rep_in,
                 step_size,
                 use_cmov,
-                handle_sequence,
+                sink,
             )
         };
         // Persist the kernel's rep state for the next block.
@@ -1414,7 +1412,7 @@ impl FastKernelMatcher {
         &mut self,
         block_start: usize,
         block_end: usize,
-        handle_sequence: impl FnMut(Sequence),
+        sink: &mut impl FastSink,
     ) {
         let (ptr, total_len) = self
             .borrowed
@@ -1429,7 +1427,7 @@ impl FastKernelMatcher {
             "borrowed block bounds out of range: start={block_start} end={block_end} total={total_len}",
         );
         if self.loaded_dict_end != 0 {
-            self.start_matching_borrowed_copied_dict(block_start, block_end, handle_sequence);
+            self.start_matching_borrowed_copied_dict(block_start, block_end, sink);
             return;
         }
         // Borrowed scans store positions up to `block_end`; record them for
@@ -1463,7 +1461,7 @@ impl FastKernelMatcher {
             rep_in,
             self.step_size,
             self.use_cmov,
-            handle_sequence,
+            sink,
         );
         self.rep = rep_out;
         // Record the scanned range so `last_committed_space` can return
@@ -1482,7 +1480,7 @@ impl FastKernelMatcher {
         &mut self,
         block_start: usize,
         block_end: usize,
-        handle_sequence: impl FnMut(Sequence),
+        sink: &mut impl FastSink,
     ) {
         let (ptr, _) = self
             .borrowed
@@ -1541,7 +1539,7 @@ impl FastKernelMatcher {
             self.rep,
             self.step_size,
             self.use_cmov,
-            handle_sequence,
+            sink,
         );
         self.last_borrowed_block = Some((block_start, block_end));
     }
@@ -1569,7 +1567,7 @@ impl FastKernelMatcher {
         &mut self,
         block_start: usize,
         block_end: usize,
-        mut handle_sequence: impl FnMut(Sequence),
+        sink: &mut impl FastSink,
     ) {
         use super::fast_kernel::kernel::{PrefixBounds, compress_block_fast_dict_borrowed};
         let (ptr, total_len) = self
@@ -1653,7 +1651,7 @@ impl FastKernelMatcher {
 
         macro_rules! run {
             ($mls:literal, $cmov:literal) => {
-                compress_block_fast_dict_borrowed::<K, $mls, $cmov>(
+                compress_block_fast_dict_borrowed::<K, $mls, $cmov, _>(
                     inp,
                     dict,
                     block_start,
@@ -1663,7 +1661,7 @@ impl FastKernelMatcher {
                     bounds,
                     rep_in,
                     step_size,
-                    &mut handle_sequence,
+                    sink,
                 )
             };
         }
@@ -1685,9 +1683,7 @@ impl FastKernelMatcher {
         self.rep = result.rep;
 
         if result.tail_literals_len > 0 {
-            handle_sequence(Sequence::Literals {
-                len: result.tail_literals_len,
-            });
+            sink.literals(result.tail_literals_len);
         }
     }
 
@@ -2783,7 +2779,7 @@ fn run_fast_kernel_block(
     rep_in: [u32; 2],
     step_size: usize,
     use_cmov: bool,
-    mut handle_sequence: impl FnMut(Sequence),
+    sink: &mut impl FastSink,
 ) -> [u32; 2] {
     use super::fast_kernel::kernel::compress_block_fast_split;
     // Dispatch on (mls, use_cmov, tagged): each triple monomorphises the
@@ -2806,7 +2802,7 @@ fn run_fast_kernel_block(
                     hash_table,
                     rep_in,
                     step_size,
-                    &mut handle_sequence,
+                    sink,
                 )
             } else {
                 compress_block_fast::<$mls, $cmov, $tagged>(
@@ -2817,7 +2813,7 @@ fn run_fast_kernel_block(
                     hash_table,
                     rep_in,
                     step_size,
-                    &mut handle_sequence,
+                    sink,
                 )
             }
         };
@@ -2846,9 +2842,7 @@ fn run_fast_kernel_block(
 
     // Emit terminal literals if the kernel left a tail.
     if result.tail_literals_len > 0 {
-        handle_sequence(Sequence::Literals {
-            len: result.tail_literals_len,
-        });
+        sink.literals(result.tail_literals_len);
     }
 
     result.rep
@@ -2871,7 +2865,7 @@ fn run_fast_kernel_block_dict(
     step_size: usize,
     mls: u32,
     use_cmov: bool,
-    mut handle_sequence: impl FnMut(Sequence),
+    sink: &mut impl FastSink,
 ) -> [u32; 2] {
     use super::fast_kernel::kernel::compress_block_fast_dict;
 
@@ -2886,7 +2880,7 @@ fn run_fast_kernel_block_dict(
                 dict_end,
                 rep_in,
                 step_size,
-                &mut handle_sequence,
+                sink,
             )
         };
     }
@@ -2905,9 +2899,7 @@ fn run_fast_kernel_block_dict(
     };
 
     if result.tail_literals_len > 0 {
-        handle_sequence(Sequence::Literals {
-            len: result.tail_literals_len,
-        });
+        sink.literals(result.tail_literals_len);
     }
 
     result.rep
