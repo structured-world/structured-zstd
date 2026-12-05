@@ -351,15 +351,18 @@ impl MatcherStorage {
         }
     }
 
-    /// See the backends' `note_long_match`.
+    /// See the backends' `note_long_match`. Returns the offset to report for
+    /// the long match: the wire offset where the backend reports wire offsets
+    /// (the Fast scan), the plain one otherwise.
     #[cfg(feature = "ldm")]
-    fn note_long_match(&mut self, offset: usize, literal_len: usize) {
+    fn note_long_match(&mut self, offset: usize, literal_len: usize) -> usize {
         match self {
-            Self::Simple(m) => m.note_long_match(offset, literal_len),
+            Self::Simple(m) => return m.note_long_match(offset),
             Self::Dfast(m) => m.note_long_match(offset, literal_len),
             Self::Row(m) => m.note_long_match(offset, literal_len),
             Self::HashChain(m) => m.table.note_long_match(offset, literal_len),
         }
+        offset
     }
 
     /// [`super::strategy::BackendTag`] family of the active variant.
@@ -1004,18 +1007,34 @@ impl MatchGeneratorDriver {
         // The block's long matches, if any, were taken before it got here.
         self.skip_backend::<K>(None);
         if produced {
+            // The Fast backend reports wire offsets, so the producer's are coded
+            // as its scan's are, against the repeat offsets the scan's next
+            // piece starts from.
+            let mut fast_rep = match &self.storage {
+                MatcherStorage::Simple(m) => Some(m.repeat_offsets()),
+                _ => None,
+            };
             let mut literals = 0usize;
             for sequence in &slot.parse {
                 literals += sequence.lit_len as usize;
                 if sequence.match_len == 0 {
                     continue;
                 }
+                let plain = sequence.offset as usize;
                 handle_sequence(Sequence::Triple {
                     literal_len: literals,
-                    offset: sequence.offset as usize,
+                    offset: match fast_rep.as_mut() {
+                        Some(rep) => crate::encoding::simple::fast_matcher::fast_wire_offset(
+                            rep, plain, literals,
+                        ),
+                        None => plain,
+                    },
                     match_len: sequence.match_len as usize,
                 });
                 literals = 0;
+            }
+            if let (Some(rep), MatcherStorage::Simple(m)) = (fast_rep, &mut self.storage) {
+                m.set_repeat_offsets(rep);
             }
             if literals > 0 {
                 handle_sequence(Sequence::Literals { len: literals });
@@ -2432,10 +2451,36 @@ impl Matcher for MatchGeneratorDriver {
         // under the tier it chose for the frame. Either way the tier was
         // detected once, at construction.
         //
+        // The trait reports plain offsets. The Fast backend reports wire ones
+        // against the repeat offsets it starts the block from, so they are
+        // turned back here, against a copy that follows the scan's own.
+        let mut fast_rep = match &self.storage {
+            MatcherStorage::Simple(m) => Some(m.repeat_offsets()),
+            _ => None,
+        };
+        let mut plain = |sequence: Sequence| match (sequence, fast_rep.as_mut()) {
+            (
+                Sequence::Triple {
+                    literal_len,
+                    offset,
+                    match_len,
+                },
+                Some(rep),
+            ) => handle_sequence(Sequence::Triple {
+                literal_len,
+                offset: crate::encoding::simple::fast_matcher::fast_plain_offset(
+                    rep,
+                    offset,
+                    literal_len,
+                ),
+                match_len,
+            }),
+            (sequence, _) => handle_sequence(sequence),
+        };
         // The sink is passed on as one `dyn` type, so the search is compiled
         // once per tier for every such caller rather than once per caller's
         // closure; the encoder's own path keeps its sink's concrete type.
-        let sink: &mut dyn FnMut(Sequence) = &mut handle_sequence;
+        let sink: &mut dyn FnMut(Sequence) = &mut plain;
         crate::encoding::fastpath::with_encode_tier!(
             self.tier,
             K => self.start_matching_with::<K>(&mut *sink)
@@ -2577,6 +2622,31 @@ fn owned_sink<'a, F: FnMut(Sequence)>(
 }
 
 impl MatchGeneratorDriver {
+    /// Start the next block from the decoder's repeat offsets `history` if the
+    /// active backend reports wire offsets, and say whether it does. The Fast
+    /// scan does: it codes each sequence's offset against the first two
+    /// (RFC 8878 3.1.1.5) as it finds the match, as upstream's store does, and
+    /// leaves them for [`Self::fast_repeat_offsets`]. Every other backend keeps
+    /// a history of its own and reports plain offsets.
+    pub(crate) fn begin_block_offsets(&mut self, history: &[u32; 3]) -> bool {
+        match &mut self.storage {
+            MatcherStorage::Simple(m) => {
+                m.set_repeat_offsets([history[0], history[1]]);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The decoder's first two repeat offsets after a block the Fast scan
+    /// reported (see [`Self::begin_block_offsets`]).
+    pub(crate) fn fast_repeat_offsets(&self) -> [u32; 2] {
+        match &self.storage {
+            MatcherStorage::Simple(m) => m.repeat_offsets(),
+            _ => unreachable!("only the Fast scan reports wire offsets"),
+        }
+    }
+
     /// [`Matcher::start_matching`] compiled for the kernel tier `K`, the one
     /// the encoder chose for the frame. Nothing below asks for a tier.
     pub(crate) fn start_matching_with<K: EncodeTier>(

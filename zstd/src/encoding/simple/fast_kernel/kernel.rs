@@ -495,8 +495,8 @@ unsafe fn match_found<const USE_CMOV: bool, W: ScanWindow>(
     }
 }
 
-/// Output of [`compress_block_fast`] — the new repcode pair to thread
-/// through the next block's invocation, plus the number of literal
+/// Output of [`compress_block_fast`]: the decoder's first two repeat
+/// offsets once the block's sequences are applied, plus the number of literal
 /// bytes left at the tail (the caller emits these as a trailing
 /// `Sequence::Literals` so the encoder pipeline can flush the block).
 pub(crate) struct FastBlockResult {
@@ -529,8 +529,8 @@ pub(crate) struct FastBlockResult {
 ///     `match_pos > window_low` bound.
 /// - `hash_table`: the encoder's `FastHashTable`. Mutated in place;
 ///   entries are absolute indices into `data`.
-/// - `rep`: incoming `[rep_offset1, rep_offset2]` from the previous
-///   block. Returned updated in `FastBlockResult.rep`.
+/// - `rep`: the decoder's first two repeat offsets at the block's start.
+///   Returned in `FastBlockResult.rep` as they stand after it.
 /// - `step_size`: upstream zstd `stepSize = targetLength + !(targetLength) + 1`
 ///   (min 2). Drives the initial step in the 4-cursor skip schedule.
 /// - `handle_sequence`: closure that the kernel invokes once per
@@ -592,7 +592,12 @@ pub(crate) struct FastBlockResult {
 /// # Sequence emission contract
 ///
 /// The kernel emits ONLY `Sequence::Triple` callbacks — one per
-/// emitted match (repcode or explicit). Each `Triple` carries the
+/// emitted match (repcode or explicit). A `Triple`'s `offset` is the
+/// sequence's wire offset (RFC 8878 3.1.1.5) against `rep`: 1 for a
+/// repcode hit (`rep[0]` after literals, `rep[1]` after none), the match
+/// offset plus 3 for a hashed match, as upstream's `ZSTD_storeSeq` call
+/// sites store them. `rep` must therefore be the decoder's first two repeat
+/// offsets at the block's start. Each `Triple` carries the
 /// literal-run that precedes the match in its `literals` field, so
 /// the kernel never needs a separate `Sequence::Literals` mid-block
 /// call. The trailing bytes from the last anchor to the end of
@@ -1236,13 +1241,16 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             MatchFound::Rep { current0, .. } => current0,
             MatchFound::Explicit { current0, .. } => current0,
         };
-        let (mut match_ip, mut match_pos, mut m_len, offset, is_rep) = match found {
+        // The sequence's wire offset (RFC 8878 3.1.1.5), decided here as
+        // upstream's store does (`zstd_fast.c`): repeat 1 for a repcode hit,
+        // the offset plus 3 for a hashed one, whatever repeat it equals.
+        let (mut match_ip, mut match_pos, mut m_len, off_base, is_rep) = match found {
             MatchFound::Rep {
                 new_ip,
                 match0,
                 m_len,
                 current0: _,
-            } => (new_ip, match0, m_len, rep_offset1, true),
+            } => (new_ip, match0, m_len, 1, true),
             MatchFound::Explicit {
                 new_ip,
                 match_idx,
@@ -1271,7 +1279,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                 // iterations get a tighter rep_offset1.
                 rep_offset2 = rep_offset1;
                 rep_offset1 = offset;
-                (new_ip, match_pos, 4usize, offset, false)
+                (new_ip, match_pos, 4usize, offset + 3, false)
             }
         };
 
@@ -1307,10 +1315,13 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         m_len += forward;
 
         // Emit. The backward-extension loop above stops at `match_ip ==
-        // anchor` (or a byte mismatch), so `anchor <= match_ip`.
+        // anchor` (or a byte mismatch), so `anchor <= match_ip`. A repcode
+        // hit lies past the anchor (the probe sits two bytes in and steps back
+        // at most one), so its repeat 1 names `rep[0]`.
+        debug_assert!(!is_rep || match_ip > anchor);
         handle_sequence(Sequence::Triple {
             literal_len: match_ip - anchor,
-            offset,
+            offset: off_base,
             match_len: m_len,
         });
 
@@ -1377,11 +1388,12 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                 };
 
                 // Emit a lit_len=0 rep1 sequence: this branch runs with
-                // `anchor == ip0`, set by the emit before it.
+                // `anchor == ip0`, set by the emit before it. Repeat 1 after
+                // no literals names `rep[1]`, the offset matched here.
                 debug_assert_eq!(anchor, ip0);
                 handle_sequence(Sequence::Triple {
                     literal_len: 0,
-                    offset: r_off,
+                    offset: 1,
                     match_len: r_len,
                 });
 
@@ -1536,12 +1548,14 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
     let (main_tbl, main_hlog, main_bias) = main_table.hot_state_biased();
     let dict_slots = dict_table.dict_slots();
 
-    // Inner-loop result: literals end (where the match copy begins), the raw
-    // match offset, the match length, and the upstream zstd `curr` (probe position,
-    // for the post-match `curr + 2` fill). `None` → drain to cleanup.
+    // Inner-loop result: literals end (where the match copy begins), the
+    // match's wire offset (repeat 1 for a repcode hit, the offset plus 3
+    // otherwise, as `fast_scan` codes them), the match length, and the upstream
+    // zstd `curr` (probe position, for the post-match `curr + 2` fill). `None`
+    // → drain to cleanup.
     struct DictMatch {
         lit_end: usize,
-        offset: usize,
+        off_base: usize,
         m_len: usize,
         curr: usize,
     }
@@ -1583,7 +1597,7 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
                     };
                     break Some(DictMatch {
                         lit_end: ip0 + 1,
-                        offset: offset_1 as usize,
+                        off_base: 1,
                         m_len,
                         curr,
                     });
@@ -1629,7 +1643,7 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
                 offset_1 = offset as u32;
                 break Some(DictMatch {
                     lit_end: match_ip,
-                    offset,
+                    off_base: offset + 3,
                     m_len,
                     curr,
                 });
@@ -1667,7 +1681,7 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
                 offset_1 = offset as u32;
                 break Some(DictMatch {
                     lit_end: match_ip,
-                    offset,
+                    off_base: offset + 3,
                     m_len,
                     curr,
                 });
@@ -1694,11 +1708,13 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
             break 'outer;
         };
 
-        // The backward extension stops at `anchor`.
+        // The backward extension stops at `anchor`; a repcode hit starts a byte
+        // past the probe, so its repeat 1 names `rep[0]`.
         debug_assert!(m.lit_end >= anchor);
+        debug_assert!(m.off_base != 1 || m.lit_end > anchor);
         handle_sequence(Sequence::Triple {
             literal_len: m.lit_end - anchor,
-            offset: m.offset,
+            offset: m.off_base,
             match_len: m.m_len,
         });
         ip0 = m.lit_end + m.m_len;
@@ -1730,11 +1746,12 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
                 core::mem::swap(&mut offset_1, &mut offset_2);
                 let h = unsafe { hash_ptr_raw::<MLS>(base.add(ip0), main_hlog) };
                 unsafe { *main_tbl.get_unchecked_mut(h as usize) = ip0 as u32 + main_bias };
-                // The emit before this loop set `anchor = ip0`.
+                // The emit before this loop set `anchor = ip0`. Repeat 1 after no
+                // literals names `rep[1]`, the offset matched here.
                 debug_assert_eq!(anchor, ip0);
                 handle_sequence(Sequence::Triple {
                     literal_len: 0,
-                    offset: r_off,
+                    offset: 1,
                     match_len: r_len,
                 });
                 ip0 += r_len;
@@ -1968,12 +1985,13 @@ fn compress_block_fast_dict_borrowed_impl<
     );
     let dict_slots = dict_table.dict_slots();
 
-    // Inner-loop result: literals end (input offset), raw match offset, match
-    // length, and the upstream zstd `curr` probe offset for the post-match `curr + 2`
+    // Inner-loop result: literals end (input offset), the match's wire offset
+    // (repeat 1 for a repcode hit, the offset plus 3 otherwise), match length,
+    // and the upstream zstd `curr` probe offset for the post-match `curr + 2`
     // fill. `None` → drain to cleanup.
     struct DictMatch {
         lit_end: usize,
-        offset: usize,
+        off_base: usize,
         m_len: usize,
         curr: usize,
     }
@@ -2037,7 +2055,7 @@ fn compress_block_fast_dict_borrowed_impl<
                     };
                     break Some(DictMatch {
                         lit_end: rep_off,
-                        offset: offset_1 as usize,
+                        off_base: 1,
                         m_len,
                         curr: ip0,
                     });
@@ -2063,7 +2081,7 @@ fn compress_block_fast_dict_borrowed_impl<
                 if m_len >= 4 {
                     break Some(DictMatch {
                         lit_end: ip0 + 1,
-                        offset: offset_1 as usize,
+                        off_base: 1,
                         m_len,
                         curr: ip0,
                     });
@@ -2153,7 +2171,7 @@ fn compress_block_fast_dict_borrowed_impl<
                         rep1_from = offset + rep_floor;
                         break Some(DictMatch {
                             lit_end: match_ip,
-                            offset,
+                            off_base: offset + 3,
                             m_len,
                             curr: ip0,
                         });
@@ -2226,7 +2244,7 @@ fn compress_block_fast_dict_borrowed_impl<
                 rep1_from = offset + rep_floor;
                 break Some(DictMatch {
                     lit_end: match_ip,
-                    offset,
+                    off_base: offset + 3,
                     m_len,
                     curr: ip0,
                 });
@@ -2257,11 +2275,13 @@ fn compress_block_fast_dict_borrowed_impl<
             break 'outer;
         };
 
-        // The backward extension stops at `anchor`.
+        // The backward extension stops at `anchor`; a repcode hit starts a byte
+        // past the probe, so its repeat 1 names `rep[0]`.
         debug_assert!(m.lit_end >= anchor);
+        debug_assert!(m.off_base != 1 || m.lit_end > anchor);
         handle_sequence(Sequence::Triple {
             literal_len: m.lit_end - anchor,
-            offset: m.offset,
+            offset: m.off_base,
             match_len: m.m_len,
         });
         ip0 = m.lit_end + m.m_len;
@@ -2313,11 +2333,12 @@ fn compress_block_fast_dict_borrowed_impl<
                 rep1_from = r_off + rep_floor;
                 let h = unsafe { hash_ptr_raw::<MLS>(inp_base.add(ip0), main_hlog) };
                 unsafe { *main_tbl.get_unchecked_mut(h as usize) = ip0 as u32 + input_index };
-                // The emit before this loop set `anchor = ip0`.
+                // The emit before this loop set `anchor = ip0`. Repeat 1 after no
+                // literals names `rep[1]`, the offset matched here.
                 debug_assert_eq!(anchor, ip0);
                 handle_sequence(Sequence::Triple {
                     literal_len: 0,
-                    offset: r_off,
+                    offset: 1,
                     match_len: r_len,
                 });
                 ip0 += r_len;

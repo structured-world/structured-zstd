@@ -39,19 +39,14 @@
 //! - The committed history is bounded by [`eviction_cap`] (two windows, at
 //!   most the `u32` position range) once a block is committed. See
 //!   [`FastKernelMatcher::commit_block`].
-//! - `rep[0..2]` is the functional repcode state: the kernel's
-//!   two-deep stack, overwritten from `FastBlockResult.rep` after every
-//!   `start_matching`, and what the NEXT block's kernel probes against.
-//!   `offset_hist[0..3]` is NOT mutated by matching — the Fast backend
-//!   drives repcodes off `rep`, and the wire-offset repcode coding is
-//!   done downstream by `encode_raw_sequences_into` against the encode
-//!   pipeline's OWN offset history, so a per-match
-//!   `encode_offset_with_history` on the matcher would be redundant.
-//!   `offset_hist` is therefore only seeded by `prime_offset_history`
-//!   (which also sets `rep`) and otherwise stays at its `reset` default.
-//!   Do NOT reintroduce per-match `offset_hist` rotation here: it is
-//!   pure overhead on this backend (it was removed because the coded
-//!   offset it produced was discarded).
+//! - `rep[0..2]` is the decoder's first two repeat offsets as of the
+//!   block being matched: the kernel probes against it, reports every
+//!   sequence's offset as a wire code against it (RFC 8878 3.1.1.5), and
+//!   leaves it as the decoder will hold it after the block. The block
+//!   encoder sets it from its own offset history before each block and
+//!   takes it back after ([`FastKernelMatcher::set_repeat_offsets`]), so a
+//!   block the encoder writes raw, which the decoder never sees, does not
+//!   leave it behind.
 
 use crate::encoding::Sequence;
 use crate::encoding::dict_attach::DictAttach;
@@ -85,11 +80,6 @@ pub(crate) const FAST_LEVEL_1_WINDOW_LOG: u8 = 19;
 /// frame. Used both as a struct-init constant and as a recovery point
 /// in `reset`.
 pub(crate) const FAST_INITIAL_REP: [u32; 2] = [1, 4];
-
-/// Initial offset-history seed for the encoder's repcode-coded
-/// offsets — matches upstream zstd's `repToConfirm[] = { 1, 4, 8 }` at frame
-/// start.
-pub(crate) const FAST_INITIAL_OFFSET_HIST: [u32; 3] = [1, 4, 8];
 
 /// Drain start offset used by eviction / drain paths. Set to 0:
 /// `history` holds real input bytes from position 0 onward,
@@ -216,9 +206,6 @@ pub(crate) enum TableCarry {
 ///   the hash table's all-zero empty-slot value from being read as a
 ///   valid match at position 0).
 /// - `rep` carries the two-deep repcode state across blocks.
-/// - `offset_hist` is the encoder-side 3-deep offset history used by
-///   the wire encoder's repcode coding (separate from `rep`, which is
-///   the matcher's own two-deep stack for the kernel).
 /// - `hash_table` is the upstream zstd's flat `u32` hash table, persistent
 ///   across blocks (cleared only on full `reset`).
 /// - `staged_block` marks the most recently committed block, already at the
@@ -235,25 +222,18 @@ pub(crate) struct FastKernelMatcher {
     /// Upstream zstd `prefixStartIndex` — earliest position any match may
     /// reference.
     prefix_start_index: u32,
-    /// Upstream zstd `rep_offset1, rep_offset2`. Threaded into the kernel as
-    /// the `rep` array and updated from the kernel's `FastBlockResult`
-    /// after every block.
+    /// Upstream zstd `rep_offset1, rep_offset2`: the decoder's first two
+    /// repeat offsets. Threaded into the kernel as the `rep` array and
+    /// updated from the kernel's `FastBlockResult` after every block.
     rep: [u32; 2],
-    /// Encoder-side 3-deep offset history for repcode wire coding.
-    /// `pub(crate)` so the driver's `prime_with_dictionary` can
-    /// inject a seeded history without going through a setter —
-    /// matches the legacy `MatchGenerator` field-visibility pattern
-    /// the driver was written against.
-    pub(crate) offset_hist: [u32; 3],
     /// Flat hash table indexed by upstream zstd `hash_ptr<MLS>`. Persistent
     /// across blocks; only `reset` (or a `(hash_log, mls)` parameter
     /// change) reallocates it.
     hash_table: FastHashTable,
     /// `1 << window_log`. Soft upper bound on `history.len()` — once
     /// the buffer grows past this point the prefix is dropped and
-    /// `prefix_start_index` advances. `pub(crate)` for the same
-    /// reason as `offset_hist`: the driver's `prime_with_dictionary`
-    /// path widens this to accommodate retained dictionary bytes,
+    /// `prefix_start_index` advances. `pub(crate)` because the
+    /// driver's `prime_with_dictionary` path widens this to accommodate retained dictionary bytes,
     /// matching the legacy MatchGenerator pattern.
     pub(crate) max_window_size: usize,
     /// Decoder-side window size (in `log` bits). Reported to the
@@ -366,7 +346,6 @@ impl Clone for FastKernelMatcher {
             uncommitted_len: self.uncommitted_len,
             prefix_start_index: self.prefix_start_index,
             rep: self.rep,
-            offset_hist: self.offset_hist,
             hash_table: self.hash_table.clone(),
             max_window_size: self.max_window_size,
             window_log: self.window_log,
@@ -395,7 +374,6 @@ impl Clone for FastKernelMatcher {
         self.uncommitted_len = source.uncommitted_len;
         self.prefix_start_index = source.prefix_start_index;
         self.rep = source.rep;
-        self.offset_hist = source.offset_hist;
         self.hash_table.clone_from(&source.hash_table);
         self.max_window_size = source.max_window_size;
         self.window_log = source.window_log;
@@ -632,7 +610,6 @@ impl FastKernelMatcher {
             // prefix_start_index back to 1.
             prefix_start_index: INITIAL_PREFIX_START_INDEX,
             rep: FAST_INITIAL_REP,
-            offset_hist: FAST_INITIAL_OFFSET_HIST,
             hash_table,
             max_window_size: 1usize << window_log,
             window_log,
@@ -811,7 +788,6 @@ impl FastKernelMatcher {
         // dict's `[1, region)` stay reachable to the kernel and the decoder.
         self.prefix_start_index = INITIAL_PREFIX_START_INDEX;
         self.rep = FAST_INITIAL_REP;
-        self.offset_hist = FAST_INITIAL_OFFSET_HIST;
         self.window_log = window_log;
         self.use_cmov = window_log < 19;
         self.step_size = step_size;
@@ -1766,7 +1742,7 @@ impl FastKernelMatcher {
         let block_start = self.take_staged_block();
         // Rep state survives unchanged: skip should look idempotent
         // to the next block's matcher (no fake match implies no rep
-        // promotion). offset_hist likewise unchanged.
+        // promotion).
 
         // Dictionary-priming path: explicit `Some(false)` means the
         // upstream knows the block is compressible material that the
@@ -1854,18 +1830,14 @@ impl FastKernelMatcher {
         self.borrowed.map(|_| self.history_bytes())
     }
 
-    /// Carry a long-distance match the driver emitted into the repeat
-    /// offsets: the kernel's pair shifts it in as the newest (upstream
-    /// `ZSTD_ldm_blockCompress`), the encoder-side history takes it as the
-    /// encoder will code it.
+    /// Carry a long-distance match the driver takes into the repeat offsets and
+    /// return the wire offset it reports for it: the offset plus 3, shifted in
+    /// as the newest repeat, as upstream stores a long match
+    /// (`ZSTD_ldm_blockCompress`, `OFFSET_TO_OFFBASE`).
     #[cfg(feature = "ldm")]
-    pub(crate) fn note_long_match(&mut self, offset: usize, literal_len: usize) {
+    pub(crate) fn note_long_match(&mut self, offset: usize) -> usize {
         self.rep = [offset as u32, self.rep[0]];
-        let _ = crate::encoding::blocks::encode_offset_with_history(
-            offset as u32,
-            literal_len as u32,
-            &mut self.offset_hist,
-        );
+        offset + 3
     }
 
     /// Commit one slice of a COPY-mode dictionary: append it to history, index
@@ -2084,22 +2056,17 @@ impl FastKernelMatcher {
         }
     }
 
-    /// Seed both the wire encoder's offset history AND the kernel's
-    /// repcode state from a primed dictionary load. Upstream zstd's
-    /// `ZSTD_dictAndWindowLoad` restores `rep[0..2]` to the
-    /// dictionary's stored `repToConfirm[0..2]`; the wire encoder
-    /// uses the same triple as its 3-deep offset history. Setting
-    /// only one side leaves the kernel making repcode decisions
-    /// against stale FAST_INITIAL_REP while the wire encoder uses
-    /// the primed values — divergent wire encoding.
-    ///
-    /// This setter writes both fields atomically. `rep[0..2]`
-    /// mirrors `offset_hist[0..2]`; `offset_hist[2]` (the
-    /// rep3 slot) lives only on the wire encoder side since the
-    /// kernel's `rep` is two-deep.
-    pub(crate) fn prime_offset_history(&mut self, offset_hist: [u32; 3]) {
-        self.offset_hist = offset_hist;
-        self.rep = [offset_hist[0], offset_hist[1]];
+    /// Set the decoder's first two repeat offsets the next scan starts from,
+    /// which its wire offsets are coded against: a dictionary's stored ones
+    /// (upstream `ZSTD_dictAndWindowLoad`), or the block encoder's history at
+    /// a block's start.
+    pub(crate) fn set_repeat_offsets(&mut self, rep: [u32; 2]) {
+        self.rep = rep;
+    }
+
+    /// The decoder's first two repeat offsets after the last scan.
+    pub(crate) fn repeat_offsets(&self) -> [u32; 2] {
+        self.rep
     }
 
     /// Drop history bytes past `max_window_size` before the staged block via
@@ -2728,23 +2695,44 @@ impl FastKernelMatcher {
     }
 }
 
-/// Run the Fast kernel over `history[..]` for the block starting at
-/// `block_start`, streaming emissions straight to `handle_sequence` and
-/// emitting any terminal tail literals. Returns the kernel's two-deep
-/// `rep` state for the caller to persist.
-///
-/// The Fast backend does NOT mutate the matcher's `offset_hist`: repcode
-/// probes run off `rep`, and the wire-offset repcode coding is done
-/// downstream by `encode_raw_sequences_into` against the encode
-/// pipeline's own offset history. So emissions are forwarded verbatim,
-/// with no per-match offset-history rotation here.
-///
-/// A free function (not a method) so the owned and borrowed
-/// `start_matching` paths share one copy of the `(mls, use_cmov)`
-/// dispatch: passing the disjoint `&mut` borrow of `hash_table` as an
-/// explicit parameter sidesteps the `&self`-vs-`&mut self.hash_table`
-/// conflict a `&self` accessor would create, the same reason the window
-/// slice is selected by the caller and handed in.
+/// The wire offset (RFC 8878 3.1.1.5) of a plain `offset` after `literal_len`
+/// literals, against the decoder's first two repeat offsets `rep`, which it
+/// advances as the decoder will: repeat 1 when the offset is the repeat the
+/// literal count names (`rep[0]` after literals, `rep[1]` after none), the
+/// offset plus 3 otherwise. For a sequence that reaches the Fast backend's
+/// report from elsewhere (a sequence producer), coded so that the scan's
+/// sequences after it read the same history.
+pub(crate) fn fast_wire_offset(rep: &mut [u32; 2], offset: usize, literal_len: usize) -> usize {
+    let named = if literal_len == 0 { rep[1] } else { rep[0] };
+    if offset == named as usize {
+        if literal_len == 0 {
+            rep.swap(0, 1);
+        }
+        1
+    } else {
+        *rep = [offset as u32, rep[0]];
+        offset + 3
+    }
+}
+
+/// The plain offset of a wire offset the Fast backend reported after
+/// `literal_len` literals, against `rep`, which it advances as
+/// [`fast_wire_offset`] did: the inverse of that coding.
+pub(crate) fn fast_plain_offset(rep: &mut [u32; 2], off_base: usize, literal_len: usize) -> usize {
+    // The Fast backend names no repeat but the one its literal count selects.
+    debug_assert!(off_base == 1 || off_base > 3, "wire offset {off_base}");
+    if off_base > 3 {
+        let offset = off_base - 3;
+        *rep = [offset as u32, rep[0]];
+        offset
+    } else if literal_len == 0 {
+        rep.swap(0, 1);
+        rep[0] as usize
+    } else {
+        rep[0] as usize
+    }
+}
+
 /// Whether every position an owned history can reach fits a tagged slot: the
 /// history drains back to one window once an append would pass twice that, so
 /// it never holds more than two windows and one pending block.

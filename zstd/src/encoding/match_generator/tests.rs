@@ -3167,7 +3167,7 @@ fn prime_with_dictionary_applies_offset_history_even_when_content_is_empty() {
 
     driver.prime_with_dictionary(&[], [11, 7, 3]);
 
-    assert_eq!(driver.simple_mut().offset_hist, [11, 7, 3]);
+    assert_eq!(driver.simple_mut().repeat_offsets(), [11, 7]);
 }
 
 #[test]

@@ -127,12 +127,12 @@ impl MatchGeneratorDriver {
             let gap_literals = gap.expect("the gap sink only ever writes Some");
             self.storage.commit_piece(seq.match_length);
             self.storage.skip_long_match();
+            let offset = self.storage.note_long_match(seq.offset, gap_literals);
             handle_sequence(Sequence::Triple {
                 literal_len: gap_literals,
-                offset: seq.offset,
+                offset,
                 match_len: seq.match_length,
             });
-            self.storage.note_long_match(seq.offset, gap_literals);
             consumed += seq.lit_length + seq.match_length;
         }
         let tail = block_len - consumed;
@@ -181,12 +181,12 @@ impl MatchGeneratorDriver {
             let gap_literals = gap.expect("the gap sink only ever writes Some");
             simple.skip_long_match_borrowed(pos, pos + seq.match_length);
             pos += seq.match_length;
+            let off_base = simple.note_long_match(seq.offset);
             handle_sequence(Sequence::Triple {
                 literal_len: gap_literals,
-                offset: seq.offset,
+                offset: off_base,
                 match_len: seq.match_length,
             });
-            simple.note_long_match(seq.offset, gap_literals);
         }
         if pos != block_end {
             let mut forward = None;

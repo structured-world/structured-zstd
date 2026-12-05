@@ -905,14 +905,20 @@ fn collect_block_sequences<M: Matcher, K: EncodeTier>(
     // back by position, so no sequence may follow them.
     let mut tail = 0usize;
     let sequences = &mut parts.sequences;
-    // The Fast band codes each offset as it is emitted, against the history the
-    // block starts from. Upstream decides the offBase at the store
-    // (`ZSTD_storeSeq` in `zstd_fast.c`); here the derivation is inlined at
-    // each of the kernel's emit sites, where the rep-or-explicit outcome is
-    // nearly fixed per site and predicts, instead of in a later pass where every
-    // sequence waits on the history the previous one rotated. A block written
-    // raw restores `offset_hist`, so the next block starts from the decoder's
-    // history either way.
+    // The Fast band's sequences are coded as they are found, against the
+    // history the block starts from. The Fast scan reports them coded itself:
+    // it knows at each store whether it took a repcode, and codes it there as
+    // upstream's `ZSTD_storeSeq` call sites do (`zstd_fast.c`), against the
+    // first two repeat offsets, handed to it here and taken back after the
+    // block. The rest of the band (Dfast, a matcher from outside the crate)
+    // reports plain offsets, coded here at each emit site, where the
+    // rep-or-explicit outcome is nearly fixed per site and predicts. A block
+    // written raw restores `offset_hist`, so the next block starts from the
+    // decoder's history either way.
+    //
+    // After a block the Fast scan coded, `offset_hist[2]` is not kept: the
+    // band never codes against it, and upstream's fast compressor writes back
+    // only `rep[0..1]` as well.
     //
     // Greedy and above keep the raw offset and are coded once the partition a
     // sequence lands in is about to be encoded (`fill_and_count`), since the
@@ -929,7 +935,16 @@ fn collect_block_sequences<M: Matcher, K: EncodeTier>(
     // matcher type.
     match state.matcher.builtin_driver() {
         Some(driver) => {
-            builtin_block_sequences::<K>(driver, &mut tail, sequences, code_offsets, &mut hist);
+            let scan_codes = driver.begin_block_offsets(&hist);
+            // A coded block must be read as one (`fill_and_count`).
+            debug_assert!(!scan_codes || code_offsets);
+            let sink_codes = code_offsets && !scan_codes;
+            builtin_block_sequences::<K>(driver, &mut tail, sequences, sink_codes, &mut hist);
+            if scan_codes {
+                let [rep0, rep1] = driver.fast_repeat_offsets();
+                hist[0] = rep0;
+                hist[1] = rep1;
+            }
             // The unchecked push rests on every built-in sequence covering the
             // frame's sequence floor; checked here, after the search, so the
             // record inlined in the match loop carries nothing for it.

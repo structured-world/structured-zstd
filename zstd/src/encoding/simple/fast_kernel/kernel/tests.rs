@@ -4,13 +4,23 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 /// Record `seq` as `(literal bytes, offset, match_len)`, the literal bytes
-/// read from the block through `replay`; trailing literals record offset and
-/// match length 0.
-fn capture(replay: &mut BlockReplay<'_>, seq: Sequence) -> (Vec<u8>, usize, usize) {
+/// read from the block through `replay` and the offset made plain again
+/// against `rep`, the repeat offsets the kernel was handed, which it follows;
+/// trailing literals record offset and match length 0.
+fn capture(
+    replay: &mut BlockReplay<'_>,
+    rep: &mut [u32; 2],
+    seq: Sequence,
+) -> (Vec<u8>, usize, usize) {
     let (offset, match_len) = match seq {
         Sequence::Triple {
-            offset, match_len, ..
-        } => (offset, match_len),
+            literal_len,
+            offset,
+            match_len,
+        } => (
+            crate::encoding::simple::fast_matcher::fast_plain_offset(rep, offset, literal_len),
+            match_len,
+        ),
         Sequence::Literals { .. } => (0, 0),
     };
     (replay.literals(seq).to_vec(), offset, match_len)
@@ -27,7 +37,8 @@ fn run_block(
     let mut table = FastHashTable::new(hash_log, mls);
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(data);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [0, 0];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
     let result = match mls {
         4 => compress_block_fast::<4, false, false>(
             data,
@@ -137,7 +148,8 @@ fn run_block_with_rep(
     let mut table = FastHashTable::new(hash_log, 4);
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(data);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut plain_rep = rep;
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut plain_rep, seq));
     let result = compress_block_fast::<4, false, false>(
         data,
         0,
@@ -276,7 +288,8 @@ fn prefix_start_index_filter_rejects_below_window() {
 
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(&data);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [0, 0];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
     // prefix_start_index=5 blocks index 0.
     let _ = compress_block_fast::<4, false, false>(
         &data,
@@ -359,7 +372,8 @@ fn match_found_rejects_stale_entry_below_prefix_floor() {
 
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(&data[50..]);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [0, 0];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
     // prefix_start_index = 50 — match_idx=5 is below the floor and
     // must be rejected by the upstream zstd-parity prefix filter in
     // `match_found`.
@@ -446,7 +460,8 @@ fn rep_offset_save_restore_when_out_of_range() {
     let mut table = FastHashTable::new(10, 4);
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(&data);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [huge, 7];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
     let result = compress_block_fast::<4, false, false>(
         &data,
         0,
@@ -493,7 +508,8 @@ fn cmov_variant_matches_branch_variant_output() {
         let mut table = FastHashTable::new(12, 4);
         let mut tuples = alloc::vec::Vec::new();
         let mut replay = BlockReplay::new(&data);
-        let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+        let mut rep = [0, 0];
+        let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
         if use_cmov {
             let _ = compress_block_fast::<4, true, false>(
                 &data,
@@ -648,7 +664,8 @@ fn borrowed_dict_kernel_reconstructs_via_dual_base() {
 
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(&inp);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [0, 0];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
 
     let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false>(
         &inp,
@@ -842,7 +859,8 @@ fn borrowed_dict_kernel_takes_a_repcode_whose_candidate_is_in_the_dictionary() {
 
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(&inp);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [offset_1, 0];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
 
     let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false>(
         &inp,
@@ -911,7 +929,8 @@ fn borrowed_dict_kernel_rejects_a_short_repcode_in_the_dictionary_tail() {
 
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(&inp);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [3, 0];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
 
     let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false>(
         &inp,
@@ -977,7 +996,8 @@ fn borrowed_dict_kernel_finds_a_match_starting_in_the_dictionary_tail() {
 
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(&inp);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [0, 0];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
 
     let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false>(
         &inp,
