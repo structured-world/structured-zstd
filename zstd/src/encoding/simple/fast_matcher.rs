@@ -248,6 +248,9 @@ pub(crate) struct FastKernelMatcher {
     /// `adjust_params_for_source_size` clamps `window_log` below
     /// the upstream zstd default of 19, flipping `use_cmov` on).
     use_cmov: bool,
+    /// The encoder's kernel tier has BMI2 ([`kernel_tier_has_bmi2`]), resolved
+    /// once at construction: the plain scan then runs its BMI2 build.
+    bmi2: bool,
     /// Initial step the kernel uses for the 4-cursor body's skip
     /// schedule. Upstream zstd `stepSize = targetLength + !(targetLength) +
     /// 1` (min 2). Negative-level frames set this to 2..8 to
@@ -349,6 +352,7 @@ impl Clone for FastKernelMatcher {
             max_window_size: self.max_window_size,
             window_log: self.window_log,
             use_cmov: self.use_cmov,
+            bmi2: self.bmi2,
             step_size: self.step_size,
             staged_block: self.staged_block,
             last_block_start: self.last_block_start,
@@ -377,6 +381,7 @@ impl Clone for FastKernelMatcher {
         self.max_window_size = source.max_window_size;
         self.window_log = source.window_log;
         self.use_cmov = source.use_cmov;
+        self.bmi2 = source.bmi2;
         self.step_size = source.step_size;
         self.staged_block = source.staged_block;
         self.last_block_start = source.last_block_start;
@@ -613,6 +618,7 @@ impl FastKernelMatcher {
             max_window_size: 1usize << window_log,
             window_log,
             use_cmov: window_log < 19,
+            bmi2: kernel_tier_has_bmi2(),
             step_size,
             staged_block: None,
             borrowed: None,
@@ -1383,6 +1389,7 @@ impl FastKernelMatcher {
                 rep_in,
                 step_size,
                 use_cmov,
+                self.bmi2,
                 sink,
             )
         };
@@ -1461,6 +1468,7 @@ impl FastKernelMatcher {
             rep_in,
             self.step_size,
             self.use_cmov,
+            self.bmi2,
             sink,
         );
         self.rep = rep_out;
@@ -1539,6 +1547,7 @@ impl FastKernelMatcher {
             self.rep,
             self.step_size,
             self.use_cmov,
+            self.bmi2,
             sink,
         );
         self.last_borrowed_block = Some((block_start, block_end));
@@ -2779,9 +2788,15 @@ fn run_fast_kernel_block(
     rep_in: [u32; 2],
     step_size: usize,
     use_cmov: bool,
+    bmi2: bool,
     sink: &mut impl FastSink,
 ) -> [u32; 2] {
     use super::fast_kernel::kernel::compress_block_fast_split;
+    #[cfg(not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        feature = "kernel-avx2"
+    )))]
+    let _ = bmi2;
     // Dispatch on (mls, use_cmov, tagged): each triple monomorphises the
     // kernel hot loop independently. A table is tagged only under the cmov
     // probe (see `reset`), so the branch probe dispatches to the bare kernel
@@ -2805,6 +2820,34 @@ fn run_fast_kernel_block(
                     sink,
                 )
             } else {
+                #[cfg(all(
+                    any(target_arch = "x86", target_arch = "x86_64"),
+                    feature = "kernel-avx2"
+                ))]
+                if bmi2 {
+                    // SAFETY: `bmi2` holds only when the encoder's tier is
+                    // `Avx2Bmi2`, which detection grants on a CPU with BMI2
+                    // (`kernel_tier_has_bmi2`).
+                    return finish_fast_block(
+                        unsafe {
+                            super::fast_kernel::kernel::compress_block_fast_bmi2::<
+                                $mls,
+                                $cmov,
+                                $tagged,
+                            >(
+                                history,
+                                origin,
+                                block_start,
+                                bounds,
+                                hash_table,
+                                rep_in,
+                                step_size,
+                                sink,
+                            )
+                        },
+                        sink,
+                    );
+                }
                 compress_block_fast::<$mls, $cmov, $tagged>(
                     history,
                     origin,
@@ -2839,13 +2882,43 @@ fn run_fast_kernel_block(
              got mls={mls}, which means the table was bypassed",
         ),
     };
+    finish_fast_block(result, sink)
+}
 
-    // Emit terminal literals if the kernel left a tail.
+/// The block's trailing literals reported to `sink`, and the repcodes the
+/// scan leaves for the next block.
+#[inline(always)]
+fn finish_fast_block(
+    result: super::fast_kernel::kernel::FastBlockResult,
+    sink: &mut impl FastSink,
+) -> [u32; 2] {
     if result.tail_literals_len > 0 {
         sink.literals(result.tail_literals_len);
     }
-
     result.rep
+}
+
+/// Whether the encoder's kernel tier (`select_kernel`) has BMI2. Detection
+/// grants `Avx2Bmi2` only on a CPU with AVX2 and BMI2, and a capped tier
+/// (`cpu_allows`) keeps the baseline build.
+fn kernel_tier_has_bmi2() -> bool {
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        feature = "kernel-avx2"
+    ))]
+    {
+        matches!(
+            crate::encoding::fastpath::select_kernel(),
+            crate::encoding::fastpath::FastpathKernel::Avx2Bmi2
+        )
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        feature = "kernel-avx2"
+    )))]
+    {
+        false
+    }
 }
 
 /// Dictionary-primed counterpart of [`run_fast_kernel_block`]: dispatches the

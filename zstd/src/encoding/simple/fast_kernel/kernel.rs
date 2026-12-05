@@ -689,6 +689,71 @@ pub(crate) fn compress_block_fast<const MLS: u32, const USE_CMOV: bool, const TA
     step_size: usize,
     sink: &mut impl FastSink,
 ) -> FastBlockResult {
+    compress_block_fast_impl::<MLS, USE_CMOV, TAGGED>(
+        data,
+        origin,
+        block_start,
+        bounds,
+        hash_table,
+        rep,
+        step_size,
+        sink,
+    )
+}
+
+/// [`compress_block_fast`] built with BMI2, for a CPU the encoder's tier
+/// says has it: the scan's hash shift (`shrx`) then takes any register, where
+/// the baseline shift needs `%cl` and spills it in the register-saturated
+/// scan loop.
+///
+/// # Safety
+/// The CPU must support BMI1 and BMI2.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    feature = "kernel-avx2"
+))]
+#[target_feature(enable = "bmi1,bmi2")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn compress_block_fast_bmi2<
+    const MLS: u32,
+    const USE_CMOV: bool,
+    const TAGGED: bool,
+>(
+    data: &[u8],
+    origin: usize,
+    block_start: usize,
+    bounds: PrefixBounds,
+    hash_table: &mut FastHashTable,
+    rep: [u32; 2],
+    step_size: usize,
+    sink: &mut impl FastSink,
+) -> FastBlockResult {
+    compress_block_fast_impl::<MLS, USE_CMOV, TAGGED>(
+        data,
+        origin,
+        block_start,
+        bounds,
+        hash_table,
+        rep,
+        step_size,
+        sink,
+    )
+}
+
+/// The body of [`compress_block_fast`], inlined into each build of it.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn compress_block_fast_impl<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool>(
+    data: &[u8],
+    origin: usize,
+    block_start: usize,
+    bounds: PrefixBounds,
+    hash_table: &mut FastHashTable,
+    rep: [u32; 2],
+    step_size: usize,
+    sink: &mut impl FastSink,
+) -> FastBlockResult {
     // Every read lies at or past the window floor, so none reaches before
     // `data` when the floor is past `origin`.
     assert!(
