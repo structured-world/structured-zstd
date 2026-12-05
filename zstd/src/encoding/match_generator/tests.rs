@@ -6126,11 +6126,11 @@ fn fast_slots_stay_bare_under_the_branch_probe_and_tag_small_copy_dictionaries()
     );
 }
 
-/// i686 keeps the dfast tables bare below `DFAST_TAGGED_WINDOW_FLOOR`: its loop
-/// spills the three tags a tagged scan carries. Every other target tags every
-/// eligible window, and all tag a window past the floor.
+/// i686 keeps the dfast tables bare over `DFAST_BARE_WINDOWS`: its loop spills
+/// the three tags a tagged scan carries. Every other target tags every
+/// eligible window, and all tag a tiny window and one past the range.
 #[test]
-fn a_small_dfast_window_is_tagged_except_on_i686() {
+fn a_mid_dfast_window_is_tagged_except_on_i686() {
     use crate::encoding::workspace::{IngestPlan, Workspace, no_trailing};
     let layout = |source: usize| {
         let mut driver = MatchGeneratorDriver::new(1 << 17, 1);
@@ -6144,19 +6144,26 @@ fn a_small_dfast_window_is_tagged_except_on_i686() {
         )
     };
 
-    let (window, tagged) = layout(10 * 1024);
+    let (window, tagged) = layout(1024);
     assert!(
-        window < 1 << 18,
-        "fixture: a 10 KiB frame's window is under the i686 floor",
+        window < 1 << 13,
+        "fixture: a 1 KiB frame's window is under the i686 bare range",
+    );
+    assert!(tagged, "a tiny window is tagged on every target");
+
+    let (window, tagged) = layout(32 * 1024);
+    assert!(
+        ((1 << 13)..(1 << 18)).contains(&window),
+        "fixture: a 32 KiB frame's window is in the i686 bare range",
     );
     assert_eq!(tagged, !cfg!(target_arch = "x86"));
 
     let (window, tagged) = layout(1 << 20);
     assert!(
         window >= 1 << 18,
-        "fixture: a 1 MiB frame's window is past the i686 floor",
+        "fixture: a 1 MiB frame's window is past the i686 bare range",
     );
-    assert!(tagged, "a window past the floor is tagged on every target");
+    assert!(tagged, "a window past the range is tagged on every target");
 }
 
 /// A driver reset on its own and then laid out in a context's workspace lets go

@@ -303,19 +303,22 @@ const DFAST_TAGGED_REBASE: u32 = 1 << 23;
 /// the rebase above keeps `DFAST_TAGGED_MAX_REL - DFAST_TAGGED_REBASE` bytes,
 /// a little under 2^23, which covers this window and a block.
 pub(crate) const DFAST_TAGGED_WINDOW_LIMIT: usize = 1 << 22;
-/// Smallest window whose frames tag the live tables. A tagged scan carries
-/// three tags across its loop; x86_64 holds them in registers, i686 with seven
-/// general registers spills them, and there the tag only pays once the window
-/// is large enough for the candidate load it skips to miss the cache. Measured
-/// on i686: bare slots 3-5% faster at a 16 KiB window and 1.5% at 64 KiB, tags
-/// 1-2.5% faster from 256 KiB; x86_64 tags win at every size.
+/// Windows whose frames keep the live tables bare. A tagged scan carries three
+/// tags across its loop; x86_64 holds them in registers, i686 with seven
+/// general registers spills them, and there the tag pays only where the
+/// candidate load it skips misses the cache (from 256 KiB) or where the bare
+/// liveness gate is a coin toss: a tiny frame's tables are about half filled,
+/// so that branch mispredicts on most probes. Measured on i686 fresh frames:
+/// tags 13% faster at a 1 KiB window and 7% at 2 KiB, even at 4 KiB, bare
+/// slots 5% faster at 8 KiB, 3-5% at 16 KiB and 1.5% at 64 KiB, tags 1-2.5%
+/// faster from 256 KiB; x86_64 tags win at every size.
 #[cfg(target_arch = "x86")]
-pub(crate) const DFAST_TAGGED_WINDOW_FLOOR: usize = 1 << 18;
+pub(crate) const DFAST_BARE_WINDOWS: core::ops::Range<usize> = (1 << 13)..(1 << 18);
 /// See the i686 definition: elsewhere every eligible window is tagged, the
 /// policy measured on x86_64 and the one targets without a measurement of their
 /// own take.
 #[cfg(not(target_arch = "x86"))]
-pub(crate) const DFAST_TAGGED_WINDOW_FLOOR: usize = 0;
+pub(crate) const DFAST_BARE_WINDOWS: core::ops::Range<usize> = 0..0;
 const _: () = assert!(
     DFAST_TAGGED_MAX_REL - DFAST_TAGGED_REBASE as usize
         >= DFAST_TAGGED_WINDOW_LIMIT + crate::common::MAX_BLOCK_SIZE as usize,

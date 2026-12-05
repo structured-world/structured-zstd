@@ -2117,17 +2117,17 @@ impl Matcher for MatchGeneratorDriver {
                 );
                 dfast.history.bind(workspace, history_bytes);
                 // Tagged slots unless the dictionary is attached (its loop reads
-                // the live tables bare) or the window, dictionary included, is
-                // past what a tagged slot's position range keeps across a rebase.
+                // the live tables bare), the window, dictionary included, is
+                // past what a tagged slot's position range keeps across a rebase,
+                // or the target scans that window faster bare.
                 // A slice scanned in place rebases as a staged stream does, at
                 // the start of the block that would pass the range, so its
                 // length does not enter.
                 let dict_len = dict_hint.map_or(0, |sizes| sizes.content);
                 let tagged = !dict_attaches
                     && max_window_size.checked_add(dict_len).is_some_and(|window| {
-                        (crate::encoding::dfast::DFAST_TAGGED_WINDOW_FLOOR
-                            ..=crate::encoding::dfast::DFAST_TAGGED_WINDOW_LIMIT)
-                            .contains(&window)
+                        window <= crate::encoding::dfast::DFAST_TAGGED_WINDOW_LIMIT
+                            && !crate::encoding::dfast::DFAST_BARE_WINDOWS.contains(&window)
                     });
                 dfast.bind_tables(workspace, tagged);
                 dfast.reset();
