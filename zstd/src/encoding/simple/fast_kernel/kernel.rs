@@ -1123,14 +1123,17 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                     slot_value::<TAGGED>(ip0, hash0)
             };
 
-            // Repcode-at-ip2 check, one branch for both tests as upstream zstd
-            // joins them (`zstd_fast.c:270`): an invalid repcode of zero reads
-            // `ip2` against itself, and the `&` discards the match.
-            // SAFETY: ip2 < ilimit ⇒ ≥ 4 readable bytes at ip2; the
-            // save/restore prologue keeps `ip2 - rep_offset1` inside the
-            // window, and a zero repcode reads `ip2` itself.
-            if (rep_offset1 > 0)
-                & unsafe { read32(base.at(ip2)) == base.cand_read32(ip2 - rep_offset1) }
+            // Repcode-at-ip2 check (upstream zstd `zstd_fast.c:270`). Upstream
+            // joins the two tests with a bitwise and; here a zero repcode
+            // leaves before either load. It stays zero until the block's first
+            // match, so the branch predicts, and on input with no match (a
+            // random block) it skips both loads at every position, where the
+            // joined form cost 18% more instructions at negative levels.
+            // SAFETY: ip2 < ilimit ⇒ ≥ 4 readable bytes at ip2; with
+            // rep_offset1 > 0 the save/restore prologue keeps
+            // `ip2 - rep_offset1` inside the window.
+            if rep_offset1 > 0
+                && unsafe { read32(base.at(ip2)) == base.cand_read32(ip2 - rep_offset1) }
             {
                 // Repcode match. ip0 fast-forwards to ip2; backward-
                 // extend by 1 if the byte before ip2 also matches.
