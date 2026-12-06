@@ -556,30 +556,20 @@ fn cmov_variant_matches_branch_variant_output() {
     );
 }
 
-/// Regression test for Copilot review thread on PR #219 — cmov
-/// variant must NOT report a match when `match_idx <
-/// prefix_start_index` even if the 4 bytes at `ip` happen to
-/// equal `CMOV_DUMMY`. Without the explicit `in_range`
-/// predicate the cmov path returns `true` here, producing an
-/// out-of-window match the kernel would then encode with a
-/// bogus offset.
+/// The cmov variant must NOT report a match when `match_idx <
+/// prefix_start_index` even when the 4 bytes at `ip` equal its dummy's (the
+/// bytes one past `ip`, which a run makes equal). Without the explicit
+/// `in_range` predicate the cmov path returns `true` here, producing an
+/// out-of-window match the kernel would then encode with a bogus offset.
 #[test]
 fn cmov_variant_rejects_out_of_window_when_ip_equals_dummy() {
-    // Layout (32 bytes total):
-    //   data[0..4]  = filler (not CMOV_DUMMY, won't accidentally match)
-    //   data[4..]   = CMOV_DUMMY bytes at position 16, so read32(ip)
-    //                 at ip_pos=16 equals read32(CMOV_DUMMY).
+    // A run: read32(ip) at ip_pos=16 equals read32(ip + 1), the dummy, and
+    // the out-of-window candidate at 4 holds the same bytes as well.
     //
     // match_idx=4 is below prefix_start=10 (out of window).
-    // ip_pos=16 satisfies `ip == base.add(ip_pos)`.
-    let mut data: alloc::vec::Vec<u8> = alloc::vec![0xAA; 32];
-    data[16] = 0x12;
-    data[17] = 0x34;
-    data[18] = 0x56;
-    data[19] = 0x78;
-    // SAFETY (test fixture): ip = base + 16; both buffers cover
-    // ≥ 4 readable bytes (data.len()=32 ≥ 16+4 and CMOV_DUMMY is
-    // 4 bytes by construction).
+    let data: alloc::vec::Vec<u8> = alloc::vec![0xAA; 32];
+    // SAFETY (test fixture): ip = base + 16 has 16 readable bytes, and
+    // the candidate at 4 has 4.
     let base = data.as_ptr();
     let ip_pos = 16usize;
     let ip = unsafe { base.add(ip_pos) };

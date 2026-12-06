@@ -282,12 +282,12 @@ trait ScanWindow: Copy {
     /// `index` is in the window, four bytes before its end.
     unsafe fn cand_read32(self, index: usize) -> u32;
 
-    /// [`Self::cand_read32`] when `in_range`, else four bytes no input
-    /// position equals in practice; the caller re-tests `in_range`.
+    /// [`Self::cand_read32`] when `in_range`, else the four bytes at `dummy`;
+    /// the caller re-tests `in_range`, so they need only be readable.
     ///
     /// # Safety
-    /// As [`Self::cand_read32`] when `in_range`.
-    unsafe fn cand_read32_or_dummy(self, index: usize, in_range: bool) -> u32;
+    /// As [`Self::cand_read32`] when `in_range`; `dummy` has four readable bytes.
+    unsafe fn cand_read32_or_dummy(self, index: usize, in_range: bool, dummy: *const u8) -> u32;
 
     /// The candidate byte at `index`.
     ///
@@ -329,14 +329,10 @@ impl ScanWindow for IndexBase {
     }
 
     #[inline(always)]
-    unsafe fn cand_read32_or_dummy(self, index: usize, in_range: bool) -> u32 {
+    unsafe fn cand_read32_or_dummy(self, index: usize, in_range: bool, dummy: *const u8) -> u32 {
         // One address select and one load, the shape upstream's
         // `ZSTD_match4Found_cmov` has, which LLVM lowers to a `cmov`.
-        let addr = if in_range {
-            self.add(index)
-        } else {
-            CMOV_DUMMY.as_ptr()
-        };
+        let addr = if in_range { self.add(index) } else { dummy };
         unsafe { read32(addr) }
     }
 
@@ -400,13 +396,9 @@ impl ScanWindow for SplitWindow {
     }
 
     #[inline(always)]
-    unsafe fn cand_read32_or_dummy(self, index: usize, in_range: bool) -> u32 {
+    unsafe fn cand_read32_or_dummy(self, index: usize, in_range: bool, dummy: *const u8) -> u32 {
         let segment = self.segment(index);
-        let addr = core::hint::select_unpredictable(
-            in_range,
-            segment.wrapping_add(index),
-            CMOV_DUMMY.as_ptr(),
-        );
+        let addr = core::hint::select_unpredictable(in_range, segment.wrapping_add(index), dummy);
         unsafe { read32(addr) }
     }
 
@@ -446,7 +438,7 @@ impl ScanWindow for SplitWindow {
 ///
 /// # Safety
 ///
-/// - `ip` MUST point to ≥ 4 readable bytes (the kernel only calls
+/// - `ip` MUST point to ≥ 5 readable bytes (the kernel only calls
 ///   this when ip0..ip3 stay within `iend - HASH_READ_SIZE`).
 /// - `base` MUST be the start of the same buffer the kernel scans.
 ///   For an in-window `match_idx >= prefix_start_index`,
@@ -507,15 +499,13 @@ unsafe fn match_found<const USE_CMOV: bool, W: ScanWindow>(
 
     if USE_CMOV {
         // Upstream zstd cmov variant (`ZSTD_match4Found_cmov`): pick either
-        // `base + match_pos` or `CMOV_DUMMY` based on the prefix
-        // filter, then AND with an explicit `in_range` predicate.
-        // The compiler typically lowers the if-expression to a
-        // `cmov` on x86_64 (the "cmov" name reflects that target —
-        // we don't enforce the lowering, since LLVM is free to use
-        // a branch where it predicts well). The dummy compare alone
-        // is NOT enough — if `read32(ip)` happens to equal
-        // `CMOV_DUMMY` (rare but reachable), the out-of-window
-        // match would otherwise slip through.
+        // `base + match_pos` or a dummy based on the prefix filter, then
+        // AND with an explicit `in_range` predicate, which makes any
+        // readable dummy correct. Upstream reads a static buffer; here it is
+        // the bytes one past `ip`, an address already in hand, so the select
+        // needs no constant (on i686 a static's address is a GOT load and a
+        // stack slot per probe). Those bytes equal `ip`'s on a run, where the
+        // out-of-window candidate then costs the second test.
         //
         // The two tests end up as branches once this is inlined, so their
         // order decides what is predicted: the bytes rarely match, and the
@@ -525,10 +515,12 @@ unsafe fn match_found<const USE_CMOV: bool, W: ScanWindow>(
         // LLVM branched on the floor first and that was the scan's most
         // mispredicted branch.
         // SAFETY: both candidate addresses have ≥ 4 readable bytes
-        // (CMOV_DUMMY is exactly 4 bytes; base+match_pos has ≥ 4
-        // by the bounds check above).
+        // (`ip` has ≥ 8 by the caller's contract, so `ip + 1` has 4;
+        // base+match_pos has ≥ 4 by the bounds check above).
         let in_range = match_idx >= prefix_start_index;
-        if unsafe { read32(ip) != window.cand_read32_or_dummy(match_pos, in_range) } {
+        if unsafe {
+            read32(ip) != window.cand_read32_or_dummy(match_pos, in_range, ip.wrapping_add(1))
+        } {
             return false;
         }
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
