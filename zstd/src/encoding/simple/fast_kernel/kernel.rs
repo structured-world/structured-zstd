@@ -34,6 +34,15 @@ fn slot_value<const TAGGED: bool>(pos: usize, hash: u32) -> u32 {
     }
 }
 
+/// What a read of `hash1`'s slot returns once `written0` is stored under
+/// `hash0`, given the word `read` there before the store. A mask, not a
+/// branch: equal slots are rare on most input and constant on runs.
+#[inline(always)]
+fn forward_written<const TAGGED: bool>(read: u32, written0: u32, hash0: u32, hash1: u32) -> u32 {
+    let same = (slot_index::<TAGGED>(hash0) == slot_index::<TAGGED>(hash1)) as u32;
+    read ^ ((read ^ written0) & same.wrapping_neg())
+}
+
 /// Whether `entry` was stored under the same tag as `hash`; always in an
 /// untagged table.
 #[inline(always)]
@@ -1111,18 +1120,16 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                 current0: usize,
             },
         }
+        // Upstream zstd writes ip0's slot at the top of the body (line 272) and
+        // reads the next probe's slot at the shift. Here the write waits for
+        // that read (or for an exit, which makes it first): a table read
+        // issued right behind a table store whose address resolves late is
+        // speculated past it, and each wrong guess flushes the pipeline. The
+        // read sees the write through `forward_written`, so the table and
+        // every probe are as upstream's. SAFETY of every write below: the
+        // hash comes from hash_ptr ⇒ in-bounds; ip0 ≤ u32::MAX by the
+        // entry-point cap.
         let found: Option<MatchFound> = loop {
-            // Writeback hash for ip0 (upstream zstd line 272). Upstream zstd writes
-            // BEFORE the rep probe so the hash table reflects ip0
-            // even if the iteration's match comes from rep at ip2.
-            // SAFETY: hash0 from hash_ptr ⇒ in-bounds; ip0 ≤ u32::MAX
-            // by the entry-point cap.
-            ktrace!("PUT hash0={} pos={} (iter-start)", hash0, ip0);
-            unsafe {
-                *table.get_unchecked_mut(slot_index::<TAGGED>(hash0)) =
-                    slot_value::<TAGGED>(ip0, hash0)
-            };
-
             // Repcode-at-ip2 check (upstream zstd `zstd_fast.c:270`). Upstream
             // joins the two tests with a bitwise and; here a zero repcode
             // leaves before either load. It stays zero until the block's first
@@ -1169,6 +1176,11 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                     match0 -= 1;
                     m_len += 1;
                 }
+                ktrace!("PUT hash0={} pos={} (iter-start)", hash0, ip0);
+                unsafe {
+                    *table.get_unchecked_mut(slot_index::<TAGGED>(hash0)) =
+                        slot_value::<TAGGED>(ip0, hash0)
+                };
                 // Safe writeback for hash1 — ip1 is BEFORE ip2 (the
                 // match site), so its position won't conflict with
                 // the match's forward extension. Upstream zstd lines 286-287.
@@ -1206,6 +1218,11 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                     tag_matches::<TAGGED>(match_idx, hash0),
                 )
             } {
+                ktrace!("PUT hash0={} pos={} (iter-start)", hash0, ip0);
+                unsafe {
+                    *table.get_unchecked_mut(slot_index::<TAGGED>(hash0)) =
+                        slot_value::<TAGGED>(ip0, hash0)
+                };
                 // Safe writeback for hash1 (ip1 = ip0 + 1, before
                 // search resumption). Upstream zstd line 296.
                 ktrace!("PUT hash1={} pos={} (explicit1 post)", hash1, ip0 + 1);
@@ -1231,19 +1248,18 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             // the CURRENT ip2 (before the cursor shift below), which
             // becomes the new ip1 — so post-shift `hash1` matches
             // the new `ip1`, NOT the new `ip2`.
-            match_idx = unsafe { *table.get_unchecked(slot_index::<TAGGED>(hash1)) };
+            let read = unsafe { *table.get_unchecked(slot_index::<TAGGED>(hash1)) };
+            ktrace!("PUT hash0={} pos={} (iter-start)", hash0, ip0);
+            let written0 = slot_value::<TAGGED>(ip0, hash0);
+            unsafe { *table.get_unchecked_mut(slot_index::<TAGGED>(hash0)) = written0 };
+            match_idx = forward_written::<TAGGED>(read, written0, hash0, hash1);
             hash0 = hash1;
             hash1 = unsafe { hash_ptr_raw::<MLS>(base.at(ip2), hlog) };
             // Upstream's `ip0 = ip1; ip1 = ip2; ip2 = ip3`: from here to the
             // second shift its `ip1` is `ip2` and its `ip2` is `ip2 + 1`.
+            // The writeback for the new ip0 (upstream zstd lines 314-315)
+            // waits for the second shift or an exit, as above.
             ip0 += 1;
-
-            // Writeback for new ip0. Upstream zstd lines 314-315.
-            ktrace!("PUT hash0={} pos={} (post-shift1)", hash0, ip0);
-            unsafe {
-                *table.get_unchecked_mut(slot_index::<TAGGED>(hash0)) =
-                    slot_value::<TAGGED>(ip0, hash0)
-            };
 
             // Second explicit-match probe at the shifted ip0
             // (upstream zstd line 317).
@@ -1258,6 +1274,11 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                     tag_matches::<TAGGED>(match_idx, hash0),
                 )
             } {
+                ktrace!("PUT hash0={} pos={} (post-shift1)", hash0, ip0);
+                unsafe {
+                    *table.get_unchecked_mut(slot_index::<TAGGED>(hash0)) =
+                        slot_value::<TAGGED>(ip0, hash0)
+                };
                 // Conditional writeback: only safe if `step <= 4`
                 // (upstream zstd lines 319-324) — otherwise ip1 might fall
                 // past the match start when we resume scanning.
@@ -1285,7 +1306,11 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             // shift is the one that advances ip2/ip3 by `step`
             // rather than by 1; this is where the step-skip kicks
             // in. Upstream zstd lines 329-339.
-            match_idx = unsafe { *table.get_unchecked(slot_index::<TAGGED>(hash1)) };
+            let read = unsafe { *table.get_unchecked(slot_index::<TAGGED>(hash1)) };
+            ktrace!("PUT hash0={} pos={} (post-shift1)", hash0, ip0);
+            let written0 = slot_value::<TAGGED>(ip0, hash0);
+            unsafe { *table.get_unchecked_mut(slot_index::<TAGGED>(hash0)) = written0 };
+            match_idx = forward_written::<TAGGED>(read, written0, hash0, hash1);
             hash0 = hash1;
             hash1 = unsafe { hash_ptr_raw::<MLS>(base.at(ip2 + 1), hlog) };
             // Upstream's `ip0 = ip1; ip1 = ip2; ip2 = ip0 + step;
