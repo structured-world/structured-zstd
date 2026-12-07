@@ -39,7 +39,7 @@ fn slot_value<const TAGGED: bool>(pos: usize, hash: u32) -> u32 {
 /// address was known, and when the two named the same slot the core flushed
 /// the pipeline (L-1 10 KiB random: -8% cycles); a load that never reads the
 /// stored address cannot be caught out. On x86_64 the store resolved first.
-const SKIP_ALIASED_LOAD: bool = cfg!(target_arch = "x86");
+const SKIP_ALIASED_LOAD: bool = false;
 
 /// The word in `slot1` once `written` is stored in `slot0`: `written` when
 /// they are one slot, without loading it (see [`SKIP_ALIASED_LOAD`]).
