@@ -55,6 +55,31 @@ unsafe fn load_after_store(slot0: *mut u32, slot1: *mut u32, written: u32) -> u3
     }
 }
 
+/// The wire offset (RFC 8878 3.1.1.5) of a hashed match at `offset` after
+/// `literal_len` literals, against the decoder's first two repeat offsets
+/// `rep1` and `rep2`, which it advances as the decoder will: repeat 1 when the
+/// offset is the repeat the literal count names (`rep1` after literals, `rep2`
+/// after none), the offset plus 3 otherwise. Upstream codes every hashed match
+/// as the offset plus 3 (`zstd_fast.c`); naming the repeat is the shorter code
+/// (0.002-0.007% of a frame at negative levels) and costs once per match.
+#[inline(always)]
+pub(crate) fn hashed_off_base(
+    rep1: &mut usize,
+    rep2: &mut usize,
+    offset: usize,
+    literal_len: usize,
+) -> usize {
+    if literal_len != 0 && offset == *rep1 {
+        return 1;
+    }
+    // After no literals repeat 1 names `rep2`, and the decoder swaps the two:
+    // the same rotation as a new offset's.
+    let names_rep2 = literal_len == 0 && offset == *rep2;
+    *rep2 = *rep1;
+    *rep1 = offset;
+    if names_rep2 { 1 } else { offset + 3 }
+}
+
 /// The slot `hash` names in the table at `table`.
 ///
 /// # Safety
@@ -1414,16 +1439,16 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             MatchFound::Rep { current0, .. } => current0,
             MatchFound::Explicit { current0, .. } => current0,
         };
-        // The sequence's wire offset (RFC 8878 3.1.1.5), decided here as
-        // upstream's store does (`zstd_fast.c`): repeat 1 for a repcode hit,
-        // the offset plus 3 for a hashed one, whatever repeat it equals.
-        let (mut match_ip, mut match_pos, mut m_len, off_base, is_rep) = match found {
+        // A repcode hit's wire offset (RFC 8878 3.1.1.5) is repeat 1, as
+        // upstream's store codes it (`zstd_fast.c`); a hashed match's waits for
+        // its literal count (`hashed_off_base`, after the backward extension).
+        let (mut match_ip, mut match_pos, mut m_len, is_rep) = match found {
             MatchFound::Rep {
                 new_ip,
                 match0,
                 m_len,
                 current0: _,
-            } => (new_ip, match0, m_len, 1, true),
+            } => (new_ip, match0, m_len, true),
             MatchFound::Explicit {
                 new_ip,
                 match_idx,
@@ -1443,16 +1468,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                     "kernel invariant violated: match_pos ({match_pos}) >= new_ip ({new_ip}); \
                      hash table holds forward-pointing entry — driver/test broke writeback ordering"
                 );
-                let offset = new_ip - match_pos;
-                // Rotate the rep stack ahead of backward extension
-                // — upstream zstd stores the offset BEFORE the backward
-                // walk (lines 381-383). This way the explicit-match
-                // path's backward extension is bounded by the
-                // anchor + prefix_start_index pair; subsequent
-                // iterations get a tighter rep_offset1.
-                rep_offset2 = rep_offset1;
-                rep_offset1 = offset;
-                (new_ip, match_pos, 4usize, offset + 3, false)
+                (new_ip, match_pos, 4usize, false)
             }
         };
 
@@ -1490,8 +1506,19 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         // Emit. The backward-extension loop above stops at `match_ip ==
         // anchor` (or a byte mismatch), so `anchor <= match_ip`. A repcode
         // hit lies past the anchor (the probe sits two bytes in and steps back
-        // at most one), so its repeat 1 names `rep[0]`.
+        // at most one), so its repeat 1 names `rep[0]`. The backward walk
+        // moves the offset of neither kind.
         debug_assert!(!is_rep || match_ip > anchor);
+        let off_base = if is_rep {
+            1
+        } else {
+            hashed_off_base(
+                &mut rep_offset1,
+                &mut rep_offset2,
+                match_ip - match_pos,
+                match_ip - anchor,
+            )
+        };
         sink.triple(match_ip - anchor, off_base, m_len);
 
         ip0 = match_ip + m_len;
@@ -1796,12 +1823,17 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
                 }
                 // Any four-byte dictionary match is taken, as upstream takes it
                 // (zstd_fast.c:585-595).
-                let offset = match_ip - match_pos;
-                offset_2 = offset_1;
-                offset_1 = offset as u32;
+                let (mut rep1, mut rep2) = (offset_1 as usize, offset_2 as usize);
+                let off_base = hashed_off_base(
+                    &mut rep1,
+                    &mut rep2,
+                    match_ip - match_pos,
+                    match_ip - anchor,
+                );
+                (offset_1, offset_2) = (rep1 as u32, rep2 as u32);
                 break Some(DictMatch {
                     lit_end: match_ip,
-                    off_base: offset + 3,
+                    off_base,
                     m_len,
                     curr,
                 });
@@ -1834,12 +1866,17 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
                     match_pos -= 1;
                     m_len += 1;
                 }
-                let offset = match_ip - match_pos;
-                offset_2 = offset_1;
-                offset_1 = offset as u32;
+                let (mut rep1, mut rep2) = (offset_1 as usize, offset_2 as usize);
+                let off_base = hashed_off_base(
+                    &mut rep1,
+                    &mut rep2,
+                    match_ip - match_pos,
+                    match_ip - anchor,
+                );
+                (offset_1, offset_2) = (rep1 as u32, rep2 as u32);
                 break Some(DictMatch {
                     lit_end: match_ip,
-                    off_base: offset + 3,
+                    off_base,
                     m_len,
                     curr,
                 });
@@ -2315,13 +2352,18 @@ fn compress_block_fast_dict_borrowed_impl<
                         }
                         // Any four-byte dictionary match is taken, as upstream
                         // takes it (zstd_fast.c:585-595).
-                        let offset = (dict_end + match_ip) - match_pos;
-                        offset_2 = offset_1;
-                        offset_1 = offset as u32;
-                        rep1_from = offset + rep_floor;
+                        let (mut rep1, mut rep2) = (offset_1 as usize, offset_2 as usize);
+                        let off_base = hashed_off_base(
+                            &mut rep1,
+                            &mut rep2,
+                            (dict_end + match_ip) - match_pos,
+                            match_ip - anchor,
+                        );
+                        (offset_1, offset_2) = (rep1 as u32, rep2 as u32);
+                        rep1_from = rep1 + rep_floor;
                         break Some(DictMatch {
                             lit_end: match_ip,
-                            off_base: offset + 3,
+                            off_base,
                             m_len,
                             curr: ip0,
                         });
@@ -2388,13 +2430,18 @@ fn compress_block_fast_dict_borrowed_impl<
                     match_pos -= 1;
                     m_len += 1;
                 }
-                let offset = match_ip - match_pos;
-                offset_2 = offset_1;
-                offset_1 = offset as u32;
-                rep1_from = offset + rep_floor;
+                let (mut rep1, mut rep2) = (offset_1 as usize, offset_2 as usize);
+                let off_base = hashed_off_base(
+                    &mut rep1,
+                    &mut rep2,
+                    match_ip - match_pos,
+                    match_ip - anchor,
+                );
+                (offset_1, offset_2) = (rep1 as u32, rep2 as u32);
+                rep1_from = rep1 + rep_floor;
                 break Some(DictMatch {
                     lit_end: match_ip,
-                    off_base: offset + 3,
+                    off_base,
                     m_len,
                     curr: ip0,
                 });

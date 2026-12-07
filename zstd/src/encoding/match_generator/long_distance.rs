@@ -181,7 +181,7 @@ impl MatchGeneratorDriver {
             let gap_literals = gap.expect("the gap sink only ever writes Some");
             simple.skip_long_match_borrowed(pos, pos + seq.match_length);
             pos += seq.match_length;
-            let off_base = simple.note_long_match(seq.offset);
+            let off_base = simple.note_long_match(seq.offset, gap_literals);
             handle_sequence(Sequence::Triple {
                 literal_len: gap_literals,
                 offset: off_base,

@@ -1835,14 +1835,12 @@ impl FastKernelMatcher {
         self.borrowed.map(|_| self.history_bytes())
     }
 
-    /// Carry a long-distance match the driver takes into the repeat offsets and
-    /// return the wire offset it reports for it: the offset plus 3, shifted in
-    /// as the newest repeat, as upstream stores a long match
-    /// (`ZSTD_ldm_blockCompress`, `OFFSET_TO_OFFBASE`).
+    /// Carry a long-distance match the driver takes after `literal_len`
+    /// literals into the repeat offsets and return the wire offset it reports
+    /// for it, coded as the scan codes a hashed match ([`fast_wire_offset`]).
     #[cfg(feature = "ldm")]
-    pub(crate) fn note_long_match(&mut self, offset: usize) -> usize {
-        self.rep = [offset as u32, self.rep[0]];
-        offset + 3
+    pub(crate) fn note_long_match(&mut self, offset: usize, literal_len: usize) -> usize {
+        fast_wire_offset(&mut self.rep, offset, literal_len)
     }
 
     /// Commit one slice of a COPY-mode dictionary: append it to history, index
@@ -2701,23 +2699,18 @@ impl FastKernelMatcher {
 }
 
 /// The wire offset (RFC 8878 3.1.1.5) of a plain `offset` after `literal_len`
-/// literals, against the decoder's first two repeat offsets `rep`, which it
-/// advances as the decoder will: repeat 1 when the offset is the repeat the
-/// literal count names (`rep[0]` after literals, `rep[1]` after none), the
-/// offset plus 3 otherwise. For a sequence that reaches the Fast backend's
-/// report from elsewhere (a sequence producer), coded so that the scan's
-/// sequences after it read the same history.
+/// literals, against the decoder's first two repeat offsets `rep`, coded and
+/// advanced as the scan codes its own hashed matches
+/// ([`hashed_off_base`](super::fast_kernel::kernel::hashed_off_base)). For a
+/// sequence that reaches the Fast backend's report from elsewhere (a long
+/// match, a sequence producer), so the scan's sequences after it read the
+/// same history.
 pub(crate) fn fast_wire_offset(rep: &mut [u32; 2], offset: usize, literal_len: usize) -> usize {
-    let named = if literal_len == 0 { rep[1] } else { rep[0] };
-    if offset == named as usize {
-        if literal_len == 0 {
-            rep.swap(0, 1);
-        }
-        1
-    } else {
-        *rep = [offset as u32, rep[0]];
-        offset + 3
-    }
+    let (mut rep1, mut rep2) = (rep[0] as usize, rep[1] as usize);
+    let off_base =
+        super::fast_kernel::kernel::hashed_off_base(&mut rep1, &mut rep2, offset, literal_len);
+    *rep = [rep1 as u32, rep2 as u32];
+    off_base
 }
 
 /// The plain offset of a wire offset the Fast backend reported after

@@ -357,7 +357,7 @@ impl MatcherStorage {
     #[cfg(feature = "ldm")]
     fn note_long_match(&mut self, offset: usize, literal_len: usize) -> usize {
         match self {
-            Self::Simple(m) => return m.note_long_match(offset),
+            Self::Simple(m) => return m.note_long_match(offset, literal_len),
             Self::Dfast(m) => m.note_long_match(offset, literal_len),
             Self::Row(m) => m.note_long_match(offset, literal_len),
             Self::HashChain(m) => m.table.note_long_match(offset, literal_len),

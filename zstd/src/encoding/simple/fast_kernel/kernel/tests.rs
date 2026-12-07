@@ -3,6 +3,32 @@ use crate::encoding::test_support::BlockReplay;
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// A hashed match whose offset is the repeat its literal count names is coded
+/// as repeat 1 and leaves the repeats as the decoder will hold them (RFC 8878
+/// 3.1.2.5); any other offset is the offset plus 3, shifted in. Coding the
+/// named repeat as an offset instead cost 0.002-0.007% of a frame at the
+/// negative levels.
+#[test]
+fn hashed_off_base_names_the_repeat_its_literal_count_selects() {
+    // (rep1, rep2, offset, literal_len) -> (off_base, rep1, rep2)
+    let cases = [
+        ((10, 20, 10, 3), (1, 10, 20)),  // rep1 after literals: unchanged
+        ((10, 20, 20, 3), (23, 20, 10)), // rep2 after literals: not named
+        ((10, 20, 20, 0), (1, 20, 10)),  // rep2 after none: swapped
+        ((10, 20, 10, 0), (13, 10, 10)), // rep1 after none: not named
+        ((10, 20, 30, 5), (33, 30, 10)), // new offset: shifted in
+    ];
+    for ((rep1, rep2, offset, literal_len), expected) in cases {
+        let (mut r1, mut r2) = (rep1, rep2);
+        let off_base = hashed_off_base(&mut r1, &mut r2, offset, literal_len);
+        assert_eq!(
+            (off_base, r1, r2),
+            expected,
+            "rep ({rep1}, {rep2}), offset {offset} after {literal_len} literals"
+        );
+    }
+}
+
 /// Record `seq` as `(literal bytes, offset, match_len)`, the literal bytes
 /// read from the block through `replay` and the offset made plain again
 /// against `rep`, the repeat offsets the kernel was handed, which it follows;
