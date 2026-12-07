@@ -34,13 +34,26 @@ fn slot_value<const TAGGED: bool>(pos: usize, hash: u32) -> u32 {
     }
 }
 
-/// Whether the scan writes ip0's slot after reading the next probe's slot
-/// rather than before. On i686 the following read was speculated past the
-/// store, each wrong guess a pipeline flush (L-1 10 KiB random: -8% cycles);
-/// on x86_64 the read never waited and the reordering costs time. When both
-/// hashes name one slot, the read sees the entry before ip0's: an older
-/// candidate for the next probe, never a wrong one.
-const DEFER_SLOT_WRITE: bool = cfg!(target_arch = "x86");
+/// Whether the scan's load of the next probe's slot skips the load when that
+/// slot is the one just written. On i686 the load issued before the store's
+/// address was known, and when the two named the same slot the core flushed
+/// the pipeline (L-1 10 KiB random: -8% cycles); a load that never reads the
+/// stored address cannot be caught out. On x86_64 the store resolved first.
+const SKIP_ALIASED_LOAD: bool = cfg!(target_arch = "x86");
+
+/// The word in `slot1` once `written` is stored in `slot0`: `written` when
+/// they are one slot, without loading it (see [`SKIP_ALIASED_LOAD`]).
+///
+/// # Safety
+/// `slot1` is a slot of the table.
+#[inline(always)]
+unsafe fn load_after_store(slot0: *mut u32, slot1: *mut u32, written: u32) -> u32 {
+    if SKIP_ALIASED_LOAD && slot0 == slot1 {
+        written
+    } else {
+        unsafe { *slot1 }
+    }
+}
 
 /// The slot `hash` names in the table at `table`.
 ///
@@ -501,10 +514,11 @@ unsafe fn match_found<const USE_CMOV: bool, W: ScanWindow>(
         // Upstream zstd cmov variant (`ZSTD_match4Found_cmov`): pick either
         // `base + match_pos` or a dummy based on the prefix filter, then
         // AND with an explicit `in_range` predicate, which makes any
-        // readable dummy correct. Upstream reads a static buffer; here it is
-        // the bytes one past `ip`, an address already in hand, so the select
-        // needs no constant (on i686 a static's address is a GOT load and a
-        // stack slot per probe). Those bytes equal `ip`'s on a run, where the
+        // readable dummy correct. Upstream reads a static buffer, as x86_64
+        // does here (a rip-relative lea); on i686 a static's address is a GOT
+        // load and a stack slot per probe, so it reads the bytes one past
+        // `ip`, an address already in hand (instructions -2..-4% at L-1/L1
+        // on random frames). Those bytes equal `ip`'s on a run, where the
         // out-of-window candidate then costs the second test.
         //
         // The two tests end up as branches once this is inlined, so their
@@ -518,9 +532,12 @@ unsafe fn match_found<const USE_CMOV: bool, W: ScanWindow>(
         // (`ip` has ≥ 8 by the caller's contract, so `ip + 1` has 4;
         // base+match_pos has ≥ 4 by the bounds check above).
         let in_range = match_idx >= prefix_start_index;
-        if unsafe {
-            read32(ip) != window.cand_read32_or_dummy(match_pos, in_range, ip.wrapping_add(1))
-        } {
+        let dummy = if cfg!(target_arch = "x86") {
+            ip.wrapping_add(1)
+        } else {
+            CMOV_DUMMY.as_ptr()
+        };
+        if unsafe { read32(ip) != window.cand_read32_or_dummy(match_pos, in_range, dummy) } {
             return false;
         }
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
@@ -1164,13 +1181,10 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         let found: Option<MatchFound> = loop {
             // Writeback hash for ip0 (upstream zstd line 272), before the rep
             // probe so the table holds ip0 even when the match is the rep at ip2.
-            // With `DEFER_SLOT_WRITE` it waits for the next read or an exit.
-            if !DEFER_SLOT_WRITE {
-                ktrace!("PUT hash0={} pos={} (iter-start)", hash0, ip0);
-                unsafe {
-                    *carried_slot::<TAGGED>(table, slot0, hash0) = slot_value::<TAGGED>(ip0, hash0)
-                };
-            }
+            ktrace!("PUT hash0={} pos={} (iter-start)", hash0, ip0);
+            unsafe {
+                *carried_slot::<TAGGED>(table, slot0, hash0) = slot_value::<TAGGED>(ip0, hash0)
+            };
 
             // Repcode-at-ip2 check (upstream zstd `zstd_fast.c:270`). Upstream
             // joins the two tests with a bitwise and; here a zero repcode
@@ -1218,12 +1232,6 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                     match0 -= 1;
                     m_len += 1;
                 }
-                if DEFER_SLOT_WRITE {
-                    unsafe {
-                        *carried_slot::<TAGGED>(table, slot0, hash0) =
-                            slot_value::<TAGGED>(ip0, hash0)
-                    };
-                }
                 // Safe writeback for hash1 — ip1 is BEFORE ip2 (the
                 // match site), so its position won't conflict with
                 // the match's forward extension. Upstream zstd lines 286-287.
@@ -1261,12 +1269,6 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                     tag_matches::<TAGGED>(match_idx, hash0),
                 )
             } {
-                if DEFER_SLOT_WRITE {
-                    unsafe {
-                        *carried_slot::<TAGGED>(table, slot0, hash0) =
-                            slot_value::<TAGGED>(ip0, hash0)
-                    };
-                }
                 // Safe writeback for hash1 (ip1 = ip0 + 1, before
                 // search resumption). Upstream zstd line 296.
                 ktrace!("PUT hash1={} pos={} (explicit1 post)", hash1, ip0 + 1);
@@ -1292,12 +1294,13 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             // the CURRENT ip2 (before the cursor shift below), which
             // becomes the new ip1 — so post-shift `hash1` matches
             // the new `ip1`, NOT the new `ip2`.
-            match_idx = unsafe { *carried_slot::<TAGGED>(table, slot1, hash1) };
-            if DEFER_SLOT_WRITE {
-                unsafe {
-                    *carried_slot::<TAGGED>(table, slot0, hash0) = slot_value::<TAGGED>(ip0, hash0)
-                };
-            }
+            match_idx = unsafe {
+                load_after_store(
+                    carried_slot::<TAGGED>(table, slot0, hash0),
+                    carried_slot::<TAGGED>(table, slot1, hash1),
+                    slot_value::<TAGGED>(ip0, hash0),
+                )
+            };
             hash0 = hash1;
             slot0 = slot1;
             hash1 = unsafe { hash_ptr_raw::<MLS>(base.at(ip2), hlog) };
@@ -1306,14 +1309,11 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             // second shift its `ip1` is `ip2` and its `ip2` is `ip2 + 1`.
             ip0 += 1;
 
-            // Writeback for new ip0 (upstream zstd lines 314-315); deferred
-            // to the second shift or an exit with `DEFER_SLOT_WRITE`.
-            if !DEFER_SLOT_WRITE {
-                ktrace!("PUT hash0={} pos={} (post-shift1)", hash0, ip0);
-                unsafe {
-                    *carried_slot::<TAGGED>(table, slot0, hash0) = slot_value::<TAGGED>(ip0, hash0)
-                };
-            }
+            // Writeback for new ip0 (upstream zstd lines 314-315).
+            ktrace!("PUT hash0={} pos={} (post-shift1)", hash0, ip0);
+            unsafe {
+                *carried_slot::<TAGGED>(table, slot0, hash0) = slot_value::<TAGGED>(ip0, hash0)
+            };
 
             // Second explicit-match probe at the shifted ip0
             // (upstream zstd line 317).
@@ -1328,12 +1328,6 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                     tag_matches::<TAGGED>(match_idx, hash0),
                 )
             } {
-                if DEFER_SLOT_WRITE {
-                    unsafe {
-                        *carried_slot::<TAGGED>(table, slot0, hash0) =
-                            slot_value::<TAGGED>(ip0, hash0)
-                    };
-                }
                 // Conditional writeback: only safe if `step <= 4`
                 // (upstream zstd lines 319-324) — otherwise ip1 might fall
                 // past the match start when we resume scanning.
@@ -1361,12 +1355,13 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             // shift is the one that advances ip2/ip3 by `step`
             // rather than by 1; this is where the step-skip kicks
             // in. Upstream zstd lines 329-339.
-            match_idx = unsafe { *carried_slot::<TAGGED>(table, slot1, hash1) };
-            if DEFER_SLOT_WRITE {
-                unsafe {
-                    *carried_slot::<TAGGED>(table, slot0, hash0) = slot_value::<TAGGED>(ip0, hash0)
-                };
-            }
+            match_idx = unsafe {
+                load_after_store(
+                    carried_slot::<TAGGED>(table, slot0, hash0),
+                    carried_slot::<TAGGED>(table, slot1, hash1),
+                    slot_value::<TAGGED>(ip0, hash0),
+                )
+            };
             hash0 = hash1;
             slot0 = slot1;
             hash1 = unsafe { hash_ptr_raw::<MLS>(base.at(ip2 + 1), hlog) };

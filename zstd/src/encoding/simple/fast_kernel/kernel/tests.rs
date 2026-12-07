@@ -557,33 +557,35 @@ fn cmov_variant_matches_branch_variant_output() {
 }
 
 /// The cmov variant must NOT report a match when `match_idx <
-/// prefix_start_index` even when the 4 bytes at `ip` equal its dummy's (the
-/// bytes one past `ip`, which a run makes equal). Without the explicit
-/// `in_range` predicate the cmov path returns `true` here, producing an
-/// out-of-window match the kernel would then encode with a bogus offset.
+/// prefix_start_index` even when the 4 bytes at `ip` equal its dummy's:
+/// `CMOV_DUMMY`'s, or on i686 the bytes one past `ip`, which a run makes
+/// equal. Without the explicit `in_range` predicate the cmov path returns
+/// `true` here, producing an out-of-window match the kernel would then
+/// encode with a bogus offset. Both inputs run on every target.
 #[test]
 fn cmov_variant_rejects_out_of_window_when_ip_equals_dummy() {
-    // A run: read32(ip) at ip_pos=16 equals read32(ip + 1), the dummy, and
-    // the out-of-window candidate at 4 holds the same bytes as well.
-    //
-    // match_idx=4 is below prefix_start=10 (out of window).
-    let data: alloc::vec::Vec<u8> = alloc::vec![0xAA; 32];
-    // SAFETY (test fixture): ip = base + 16 has 16 readable bytes, and
-    // the candidate at 4 has 4.
-    let base = data.as_ptr();
-    let ip_pos = 16usize;
-    let ip = unsafe { base.add(ip_pos) };
-    let branch_result = unsafe { match_found::<false, _>(ip, IndexBase(base), 4, 10, true) };
-    assert!(
-        !branch_result,
-        "branch variant must reject out-of-window match_idx"
-    );
-    let cmov_result = unsafe { match_found::<true, _>(ip, IndexBase(base), 4, 10, true) };
-    assert!(
-        !cmov_result,
-        "cmov variant must reject out-of-window match_idx even when \
-             ip bytes coincide with CMOV_DUMMY",
-    );
+    // A run (read32(ip) equals read32(ip + 1)), and a filler with
+    // CMOV_DUMMY's bytes at ip_pos=16. match_idx=4 is below prefix_start=10.
+    let run: alloc::vec::Vec<u8> = alloc::vec![0xAA; 32];
+    let mut at_dummy: alloc::vec::Vec<u8> = alloc::vec![0xAA; 32];
+    at_dummy[16..20].copy_from_slice(&CMOV_DUMMY);
+    for data in [&run, &at_dummy] {
+        // SAFETY (test fixture): ip = base + 16 has 16 readable bytes, and
+        // the candidate at 4 has 4.
+        let base = data.as_ptr();
+        let ip = unsafe { base.add(16) };
+        let branch_result = unsafe { match_found::<false, _>(ip, IndexBase(base), 4, 10, true) };
+        assert!(
+            !branch_result,
+            "branch variant must reject out-of-window match_idx"
+        );
+        let cmov_result = unsafe { match_found::<true, _>(ip, IndexBase(base), 4, 10, true) };
+        assert!(
+            !cmov_result,
+            "cmov variant must reject out-of-window match_idx even when \
+             ip bytes coincide with its dummy",
+        );
+    }
 }
 
 /// A candidate whose short-cache tag differs is rejected even when its bytes
