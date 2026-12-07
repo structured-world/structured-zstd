@@ -1182,6 +1182,11 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         if ip2 + 1 > ilimit {
             break;
         }
+        // The nearer of the two positions the foot of the body tests `ip2`
+        // against, the step's next widening and the scan's end: one compare
+        // per iteration, and only `bound` live in the loop, where the two
+        // apart cost the i686 loop a stack reload and a branch each.
+        let mut bound = next_step.min(ilimit);
 
         // Hash precomputation for ip0 + ip1 (upstream zstd lines 261-262).
         // SAFETY: ip0, ip1 < ilimit = iend - 8, so ≥ 8 readable
@@ -1435,28 +1440,33 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             ip0 = ip2;
             ip2 = ip0 + step;
 
-            // Step-doubling: upstream zstd lines 342-347. Drives the
-            // kSearchStrength-based acceleration on incompressible
-            // regions.
-            if ip2 >= next_step {
-                step += 1;
-                debug_assert!(
-                    step <= MAX_STEP_SIZE + data_len / K_STEP_INCR + 1,
-                    "scan step {step} past the bound that keeps position sums from wrapping"
-                );
-                // Upstream zstd `zstd_fast.c:344-345`: the widening step jumps
-                // ahead of the lines the scan has pulled in, so warm the next
-                // two. A prefetch never faults, and `wrapping_add` keeps an
-                // address past the buffer end a plain value, not a pointer
-                // offset out of bounds.
-                crate::decoding::prefetch::prefetch_l1_at(base.at(ip0 + 1 + 64));
-                crate::decoding::prefetch::prefetch_l1_at(base.at(ip0 + 1 + 128));
-                next_step += K_STEP_INCR;
-            }
+            // Below `bound` neither test below can pass; upstream's order is
+            // kept past it, the step first.
+            if ip2 >= bound {
+                // Step-doubling: upstream zstd lines 342-347. Drives the
+                // kSearchStrength-based acceleration on incompressible
+                // regions.
+                if ip2 >= next_step {
+                    step += 1;
+                    debug_assert!(
+                        step <= MAX_STEP_SIZE + data_len / K_STEP_INCR + 1,
+                        "scan step {step} past the bound that keeps position sums from wrapping"
+                    );
+                    // Upstream zstd `zstd_fast.c:344-345`: the widening step
+                    // jumps ahead of the lines the scan has pulled in, so warm
+                    // the next two. A prefetch never faults, and
+                    // `wrapping_add` keeps an address past the buffer end a
+                    // plain value, not a pointer offset out of bounds.
+                    crate::decoding::prefetch::prefetch_l1_at(base.at(ip0 + 1 + 64));
+                    crate::decoding::prefetch::prefetch_l1_at(base.at(ip0 + 1 + 128));
+                    next_step += K_STEP_INCR;
+                }
 
-            // do-while termination: if ip3 walks past ilimit, drain.
-            if ip2 + 1 > ilimit {
-                break None;
+                // do-while termination: if ip3 walks past ilimit, drain.
+                if ip2 + 1 > ilimit {
+                    break None;
+                }
+                bound = next_step.min(ilimit);
             }
         };
 
