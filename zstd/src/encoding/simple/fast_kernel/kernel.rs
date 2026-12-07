@@ -110,6 +110,22 @@ fn scan_off_base(
     }
 }
 
+/// The scan's window floor as a probe reads it. On i686 the loop has no
+/// register for it: LLVM loaded it from its stack slot for the first probe,
+/// held it across the probe's two tests, then stored it back into the same
+/// slot, so every iteration's load waited on the last one's store though the
+/// value never changes. Read through a volatile load from where it lives, it
+/// is loaded at each probe and never stored. Elsewhere it stays a register.
+#[inline(always)]
+fn probe_floor(floor: &u32) -> u32 {
+    if cfg!(target_arch = "x86") {
+        // SAFETY: a shared reference is valid for a read.
+        unsafe { core::ptr::read_volatile(floor) }
+    } else {
+        *floor
+    }
+}
+
 /// The slot `hash` names in the table at `table`.
 ///
 /// # Safety
@@ -1332,7 +1348,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                     base.at(ip0),
                     base,
                     match_pos,
-                    prefix_start_index,
+                    probe_floor(&prefix_start_index),
                     tag_matches::<TAGGED>(match_idx, hash0),
                 )
             } {
@@ -1391,7 +1407,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                     base.at(ip0),
                     base,
                     match_pos,
-                    prefix_start_index,
+                    probe_floor(&prefix_start_index),
                     tag_matches::<TAGGED>(match_idx, hash0),
                 )
             } {
