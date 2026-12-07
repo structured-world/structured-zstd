@@ -1477,15 +1477,19 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             MatchFound::Explicit { current0, .. } => current0,
         };
         // A repcode hit's wire offset (RFC 8878 3.1.1.5) is repeat 1, as
-        // upstream's store codes it (`zstd_fast.c`); a hashed match's waits for
-        // its literal count (`hashed_off_base`, after the backward extension).
-        let (mut match_ip, mut match_pos, mut m_len, is_rep) = match found {
+        // upstream's store codes it (`zstd_fast.c`). A hashed match is the
+        // offset plus 3 against the search's repeats, rotated here, before the
+        // backward walk, as upstream stores it (lines 381-383); against the
+        // decoder's (`SCAN_CODES_DECODER_REPEATS`) its code waits for the
+        // literal count. The i686 loop keeps this shape: moving the rotation
+        // past the walk cost it 12% more instructions at L-1 10 KiB.
+        let (mut match_ip, mut match_pos, mut m_len, search_off_base, is_rep) = match found {
             MatchFound::Rep {
                 new_ip,
                 match0,
                 m_len,
                 current0: _,
-            } => (new_ip, match0, m_len, true),
+            } => (new_ip, match0, m_len, 1, true),
             MatchFound::Explicit {
                 new_ip,
                 match_idx,
@@ -1505,7 +1509,12 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                     "kernel invariant violated: match_pos ({match_pos}) >= new_ip ({new_ip}); \
                      hash table holds forward-pointing entry — driver/test broke writeback ordering"
                 );
-                (new_ip, match_pos, 4usize, false)
+                let offset = new_ip - match_pos;
+                if !SCAN_CODES_DECODER_REPEATS {
+                    rep_offset2 = rep_offset1;
+                    rep_offset1 = offset;
+                }
+                (new_ip, match_pos, 4usize, offset + 3, false)
             }
         };
 
@@ -1544,21 +1553,19 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         // anchor` (or a byte mismatch), so `anchor <= match_ip`. A repcode
         // hit lies past the anchor (the probe sits two bytes in and steps back
         // at most one). The backward walk moves the offset of neither kind.
-        // The search rotates its repeats on a hashed match whatever repeat it
-        // equals, as upstream does (`scan_off_base` for the code).
+        // Against the decoder's repeats the search rotates its own here, on a
+        // hashed match whatever repeat it equals, as upstream does.
         debug_assert!(!is_rep || match_ip > anchor);
-        let offset = match_ip - match_pos;
-        let off_base = scan_off_base(
-            &mut dec_rep1,
-            &mut dec_rep2,
-            offset,
-            match_ip - anchor,
-            !is_rep,
-        );
-        if !is_rep {
-            rep_offset2 = rep_offset1;
-            rep_offset1 = offset;
-        }
+        let off_base = if SCAN_CODES_DECODER_REPEATS {
+            let offset = match_ip - match_pos;
+            if !is_rep {
+                rep_offset2 = rep_offset1;
+                rep_offset1 = offset;
+            }
+            hashed_off_base(&mut dec_rep1, &mut dec_rep2, offset, match_ip - anchor)
+        } else {
+            search_off_base
+        };
         sink.triple(match_ip - anchor, off_base, m_len);
 
         ip0 = match_ip + m_len;
