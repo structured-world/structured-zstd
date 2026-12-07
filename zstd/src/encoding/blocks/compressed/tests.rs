@@ -1,7 +1,7 @@
 use super::{
     FseTableMode, LastUsedTable, RawSequence, SEQUENCE_CODE_SLOTS, SequenceHistogram,
     choose_table_from_counts, emit_single_sequence_block, encode_literal_length, encode_match_len,
-    encode_offset_with_history, min_gain, min_literals_to_compress, previous_table,
+    encode_offset_with_history, min_gain, min_literals_to_compress, name_repeats, previous_table,
     remember_last_used_tables,
 };
 use crate::encoding::frame_compressor::{
@@ -79,6 +79,32 @@ fn repeat_offset_codes_follow_rfc_mapping() {
     let mut hist = [10, 20, 30];
     assert_eq!(encode_offset_with_history(9, 0, &mut hist), 3);
     assert_eq!(hist, [9, 10, 20]);
+}
+
+/// A scan coding against its search's repeats codes a hashed match as the
+/// offset plus 3 even when it equals the repeat its literal count names, and
+/// rotates its own repeats; the block recode names that repeat and keeps the
+/// decoder's history, where the search's shifted (0.002-0.007% of a frame at
+/// the negative levels). A repcode hit after it, coded against the search's
+/// repeats, must come out against the decoder's. Runs on every target.
+#[test]
+fn name_repeats_codes_a_hashed_match_equal_to_the_named_repeat_as_that_repeat() {
+    let seq = |ll: u32, off_base: u32| RawSequence {
+        ll,
+        ml: 4,
+        off_base,
+    };
+    // Repeats [10, 20]. 1: a hashed match at 10 after literals (search: 13,
+    // repeats -> [10, 10]); 2: a hashed match at 20 after none (search: 23,
+    // repeats -> [20, 10]; decoder: rep[1] after none, repeat 1, swap ->
+    // [20, 10]); 3: the search's repcode hit at 20 after literals (repeat 1);
+    // 4: a new offset 30.
+    let mut block = [seq(3, 13), seq(0, 23), seq(2, 1), seq(5, 33)];
+    let mut hist = [10, 20, 40];
+    name_repeats(&mut block, &mut hist);
+    let codes: Vec<u32> = block.iter().map(|s| s.off_base).collect();
+    assert_eq!(codes, [1, 1, 1, 33]);
+    assert_eq!(hist[..2], [30, 20]);
 }
 
 #[test]

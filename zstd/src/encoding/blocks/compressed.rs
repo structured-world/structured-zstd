@@ -943,9 +943,13 @@ fn collect_block_sequences<M: Matcher, K: EncodeTier>(
                 builtin_block_sequences::<K>(driver, &mut tail, sequences, sink_codes, &mut hist);
             }
             if scan_codes {
-                let [rep0, rep1] = driver.fast_repeat_offsets();
-                hist[0] = rep0;
-                hist[1] = rep1;
+                if crate::encoding::simple::fast_kernel::kernel::SCAN_CODES_DECODER_REPEATS {
+                    let [rep0, rep1] = driver.fast_repeat_offsets();
+                    hist[0] = rep0;
+                    hist[1] = rep1;
+                } else {
+                    name_repeats(sequences, &mut hist);
+                }
             }
             // The unchecked push rests on every built-in sequence covering the
             // frame's sequence floor; checked here, after the search, so the
@@ -1037,6 +1041,31 @@ fn fast_block_sequences<K: EncodeTier>(
     }
     *tail += cursor.tail;
     true
+}
+
+/// Recode a block the Fast backend coded against its search's two repeats,
+/// which start from `hist` and rotate on every hashed match as upstream's
+/// search rotates them, against the decoder's: a hashed match equal to the
+/// repeat its literal count names (`rep[0]` after literals, `rep[1]` after
+/// none) is coded as that repeat (0.002-0.007% of a frame at the negative
+/// levels), and `hist` advances as the decoder will. Where the scans code the
+/// decoder's repeats themselves this is not needed (see
+/// [`SCAN_CODES_DECODER_REPEATS`]); one pass over the block's sequences, warm
+/// from the store.
+///
+/// [`SCAN_CODES_DECODER_REPEATS`]: crate::encoding::simple::fast_kernel::kernel::SCAN_CODES_DECODER_REPEATS
+#[inline(never)]
+fn name_repeats(sequences: &mut [RawSequence], hist: &mut [u32; 3]) {
+    use crate::encoding::simple::fast_matcher::{fast_plain_offset, fast_wire_offset};
+    let mut scan = [hist[0], hist[1]];
+    let mut decoder = scan;
+    for seq in sequences {
+        let ll = seq.ll as usize;
+        let offset = fast_plain_offset(&mut scan, seq.off_base as usize, ll);
+        seq.off_base = fast_wire_offset(&mut decoder, offset, ll) as u32;
+    }
+    hist[0] = decoder[0];
+    hist[1] = decoder[1];
 }
 
 /// Where the Fast scan writes its next sequence, in the block's sequence

@@ -80,6 +80,36 @@ pub(crate) fn hashed_off_base(
     if names_rep2 { 1 } else { offset + 3 }
 }
 
+/// Whether the Fast scans code their sequences against the decoder's repeats
+/// themselves, a pair of their own beside the search's. On x86_64 the pair
+/// costs the scan nothing and saves the block a pass. On i686 it reshaped the
+/// seven-register scan loop although the loop never reads it (L-1 10 KiB
+/// random 6.5% slower), so there the scans code against the search's pair, as
+/// upstream does, and the block encoder recodes the block once after it.
+pub(crate) const SCAN_CODES_DECODER_REPEATS: bool = !cfg!(target_arch = "x86");
+
+/// The wire offset of a sequence at `offset` after `literal_len` literals,
+/// `hashed` or a repcode hit: against the decoder's repeats `dec1` and `dec2`
+/// where the scan carries them ([`SCAN_CODES_DECODER_REPEATS`]), otherwise
+/// against the search's, as upstream's store codes it (repeat 1 for the hit,
+/// the offset plus 3 for a hashed match).
+#[inline(always)]
+fn scan_off_base(
+    dec1: &mut usize,
+    dec2: &mut usize,
+    offset: usize,
+    literal_len: usize,
+    hashed: bool,
+) -> usize {
+    if SCAN_CODES_DECODER_REPEATS {
+        hashed_off_base(dec1, dec2, offset, literal_len)
+    } else if hashed {
+        offset + 3
+    } else {
+        1
+    }
+}
+
 /// The slot `hash` names in the table at `table`.
 ///
 /// # Safety
@@ -1061,12 +1091,17 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
     let mut rep_offset2 = rep[1] as usize;
     // The two above are the search's repeats, rotated on every hashed match
     // as upstream rotates them; these are the decoder's, which the sequences
-    // are coded against (`hashed_off_base`) and which the block hands on. They
-    // part when a hashed match equals the repeat its literal count names.
+    // are coded against (`hashed_off_base`) and which the block hands on where
+    // the scan carries them (`SCAN_CODES_DECODER_REPEATS`). They part when a
+    // hashed match equals the repeat its literal count names.
     let mut dec_rep1 = rep[0] as usize;
     let mut dec_rep2 = rep[1] as usize;
     // Upstream zstd drops a repcode out of range for the current block from
-    // the search (`zstd_fast.c:240-244`); the decoder still holds it.
+    // the search and restores it at `_cleanup` (`zstd_fast.c:240-244`); the
+    // decoder never dropped it. Where the scan reports the search's pair, it
+    // restores them the same way.
+    let mut offset_saved1: usize = 0;
+    let mut offset_saved2: usize = 0;
     {
         // Upstream zstd (`zstd_fast.c:240-244`): `maxRep = curr - windowLow`.
         // `windowLow` is the absolute floor of in-window positions
@@ -1080,9 +1115,11 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         // regression test in `fast_matcher.rs`.
         let max_rep = (ip0 as u32).saturating_sub(window_low) as usize;
         if rep_offset2 > max_rep {
+            offset_saved2 = rep_offset2;
             rep_offset2 = 0;
         }
         if rep_offset1 > max_rep {
+            offset_saved1 = rep_offset1;
             rep_offset1 = 0;
         }
     }
@@ -1507,11 +1544,17 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         // anchor` (or a byte mismatch), so `anchor <= match_ip`. A repcode
         // hit lies past the anchor (the probe sits two bytes in and steps back
         // at most one). The backward walk moves the offset of neither kind.
-        // Both are coded against the decoder's repeats; the search rotates its
-        // own on a hashed match whatever repeat it equals, as upstream does.
+        // The search rotates its repeats on a hashed match whatever repeat it
+        // equals, as upstream does (`scan_off_base` for the code).
         debug_assert!(!is_rep || match_ip > anchor);
         let offset = match_ip - match_pos;
-        let off_base = hashed_off_base(&mut dec_rep1, &mut dec_rep2, offset, match_ip - anchor);
+        let off_base = scan_off_base(
+            &mut dec_rep1,
+            &mut dec_rep2,
+            offset,
+            match_ip - anchor,
+            !is_rep,
+        );
         if !is_rep {
             rep_offset2 = rep_offset1;
             rep_offset1 = offset;
@@ -1576,7 +1619,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                 // Emit a lit_len=0 sequence: this branch runs with
                 // `anchor == ip0`, set by the emit before it.
                 debug_assert_eq!(anchor, ip0);
-                let off_base = hashed_off_base(&mut dec_rep1, &mut dec_rep2, r_off, 0);
+                let off_base = scan_off_base(&mut dec_rep1, &mut dec_rep2, r_off, 0, false);
                 sink.triple(0, off_base, r_len);
 
                 ip0 += r_len;
@@ -1592,8 +1635,30 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         continue 'restart;
     }
 
+    let rep = if SCAN_CODES_DECODER_REPEATS {
+        [dec_rep1 as u32, dec_rep2 as u32]
+    } else {
+        // Upstream's `_cleanup`: a repeat dropped from the search comes back,
+        // and `offsetSaved2 = (offsetSaved1 && rep_offset1) ? offsetSaved1 :
+        // offsetSaved2`.
+        if offset_saved1 != 0 && rep_offset1 != 0 {
+            offset_saved2 = offset_saved1;
+        }
+        [
+            if rep_offset1 != 0 {
+                rep_offset1
+            } else {
+                offset_saved1
+            } as u32,
+            if rep_offset2 != 0 {
+                rep_offset2
+            } else {
+                offset_saved2
+            } as u32,
+        ]
+    };
     FastBlockResult {
-        rep: [dec_rep1 as u32, dec_rep2 as u32],
+        rep,
         tail_literals_len: iend_addr - anchor,
     }
 }
@@ -1874,7 +1939,13 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
         // upstream does; the sequence is coded against the decoder's.
         debug_assert!(m.lit_end >= anchor);
         debug_assert!(m.hashed || m.lit_end > anchor);
-        let off_base = hashed_off_base(&mut dec_rep1, &mut dec_rep2, m.offset, m.lit_end - anchor);
+        let off_base = scan_off_base(
+            &mut dec_rep1,
+            &mut dec_rep2,
+            m.offset,
+            m.lit_end - anchor,
+            m.hashed,
+        );
         if m.hashed {
             offset_2 = offset_1;
             offset_1 = m.offset as u32;
@@ -1911,7 +1982,7 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
                 unsafe { *main_tbl.get_unchecked_mut(h as usize) = ip0 as u32 + main_bias };
                 // The emit before this loop set `anchor = ip0`.
                 debug_assert_eq!(anchor, ip0);
-                let off_base = hashed_off_base(&mut dec_rep1, &mut dec_rep2, r_off, 0);
+                let off_base = scan_off_base(&mut dec_rep1, &mut dec_rep2, r_off, 0, false);
                 sink.triple(0, off_base, r_len);
                 ip0 += r_len;
                 anchor = ip0;
@@ -1922,7 +1993,11 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
     }
 
     FastBlockResult {
-        rep: [dec_rep1 as u32, dec_rep2 as u32],
+        rep: if SCAN_CODES_DECODER_REPEATS {
+            [dec_rep1 as u32, dec_rep2 as u32]
+        } else {
+            [offset_1, offset_2]
+        },
         tail_literals_len: data.len() - anchor,
     }
 }
@@ -2440,7 +2515,13 @@ fn compress_block_fast_dict_borrowed_impl<
         // upstream does; the sequence is coded against the decoder's.
         debug_assert!(m.lit_end >= anchor);
         debug_assert!(m.hashed || m.lit_end > anchor);
-        let off_base = hashed_off_base(&mut dec_rep1, &mut dec_rep2, m.offset, m.lit_end - anchor);
+        let off_base = scan_off_base(
+            &mut dec_rep1,
+            &mut dec_rep2,
+            m.offset,
+            m.lit_end - anchor,
+            m.hashed,
+        );
         if m.hashed {
             offset_2 = offset_1;
             offset_1 = m.offset as u32;
@@ -2498,7 +2579,7 @@ fn compress_block_fast_dict_borrowed_impl<
                 unsafe { *main_tbl.get_unchecked_mut(h as usize) = ip0 as u32 + input_index };
                 // The emit before this loop set `anchor = ip0`.
                 debug_assert_eq!(anchor, ip0);
-                let off_base = hashed_off_base(&mut dec_rep1, &mut dec_rep2, r_off, 0);
+                let off_base = scan_off_base(&mut dec_rep1, &mut dec_rep2, r_off, 0, false);
                 sink.triple(0, off_base, r_len);
                 ip0 += r_len;
                 anchor = ip0;
@@ -2509,7 +2590,11 @@ fn compress_block_fast_dict_borrowed_impl<
     }
 
     FastBlockResult {
-        rep: [dec_rep1 as u32, dec_rep2 as u32],
+        rep: if SCAN_CODES_DECODER_REPEATS {
+            [dec_rep1 as u32, dec_rep2 as u32]
+        } else {
+            [offset_1, offset_2]
+        },
         tail_literals_len: block_end - anchor,
     }
 }
