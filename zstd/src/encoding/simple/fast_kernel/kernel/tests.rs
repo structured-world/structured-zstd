@@ -459,14 +459,11 @@ fn block_just_below_hash_read_size_emits_no_sequences() {
     assert_eq!(result.tail_literals_len, data.len());
 }
 
-/// Repcode save/restore: when the incoming `rep_offset1` is
-/// larger than the addressable history (`max_rep = ip0 -
-/// prefix_start_index`), the kernel stashes it into
-/// `offset_saved1` and zeroes the live rep. If no explicit match
-/// promotes a new rep during the block, `_cleanup` must restore
-/// the saved value into the returned `rep[0]` so cross-block
-/// repcode history isn't lost. The unaffected `rep[1]` is the
-/// secondary witness that no mutation occurred mid-block.
+/// A repeat offset larger than the addressable history (`max_rep = ip0 -
+/// window_low`) is dropped from the block's search, but the decoder still
+/// holds it: with no match in the block, the returned repeats are the ones
+/// handed in, so cross-block repcode history isn't lost. Both repeats are out
+/// of range here and both must come back.
 #[test]
 fn rep_offset_save_restore_when_out_of_range() {
     // Random-looking distinct bytes — no real matches the kernel
@@ -508,10 +505,11 @@ fn rep_offset_save_restore_when_out_of_range() {
         result.rep[0], huge,
         "out-of-range rep_offset1 must be restored verbatim across the block",
     );
-    // rep_offset2 was also out of range (max_rep ≈ 0..63, 7 > 1).
-    // Upstream zstd restores it through offset_saved2; the in-range
-    // restoration path is the second witness.
-    assert_eq!(result.rep[1], 7, "rep_offset2 (also stashed) must restore");
+    // rep_offset2 was also out of range at the block's first position.
+    assert_eq!(
+        result.rep[1], 7,
+        "rep_offset2 (also dropped) must come back"
+    );
 }
 
 /// cmov variant: same correctness contract as branch variant —
