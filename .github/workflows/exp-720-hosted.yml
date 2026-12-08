@@ -1,0 +1,43 @@
+name: exp outsider cells on hosted runners
+
+# Experiment: the cells where the dashboard shows main behind libzstd but our
+# own Intel hosts do not, measured on the hosted runners the dashboard uses
+# (AMD Zen generations), main against this branch's head in one job. Lives
+# only on its experiment branch.
+on:
+  push:
+    branches: ['exp/720-hosted-*']
+
+permissions:
+  contents: read
+
+jobs:
+  cells:
+    name: ${{ matrix.target.name }} (${{ matrix.draw }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        draw: [1, 2, 3, 4, 5]
+        target:
+          - name: x86_64
+            triple: x86_64-unknown-linux-gnu
+            levels: level_1_fast,level_3_dfast,level_13_lazy,level_14_lazy,level_15_lazy
+            filter: '^compress/(level_1_fast/small-(1k-random|4k-log-lines)|level_3_dfast/small-1k-random|level_1[345]_lazy/high-entropy-1m)/'
+          - name: i686
+            triple: i686-unknown-linux-gnu
+            levels: level_1_fast,level_17_btopt,level_20_btultra2,level_21_btultra2,level_22_btultra2
+            filter: '^compress/(level_1_fast/small-(1k-random|4k-log-lines)|level_(17_btopt|2[012]_btultra2)/small-1k-random)/'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the 32-bit toolchain
+        if: matrix.target.name == 'i686'
+        run: |
+          rustup target add i686-unknown-linux-gnu
+          sudo apt-get update && sudo apt-get install -y gcc-multilib libc6-dev-i386
+      - name: Cells
+        run: bash .github/exp-720/outsiders.sh "${{ matrix.target.triple }}" '${{ matrix.target.filter }}' "${{ matrix.target.levels }}" "$(git rev-parse origin/main)"
