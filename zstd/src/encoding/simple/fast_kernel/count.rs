@@ -55,8 +55,67 @@
 ///
 /// The Rust port preserves the exact same chunk progression so a
 /// future cross-check against the C reference can be byte-identical.
+///
+/// The first chunk is compared in line, where most matches end; a match that
+/// runs past it continues in [`count_forward_long`], out of line. Inlined, the
+/// chunk loop shares the caller's registers: in the Fast scan its bound or a
+/// base went to the stack and was reloaded every chunk, a third load per chunk
+/// on top of the two compared words (i686 21% more cycles on a long-match
+/// input at level 1, x86_64 reloading a base the same way). Out of line it
+/// has a frame of its own, and the call is paid once per long match.
 #[inline(always)]
 pub(crate) unsafe fn count_forward(ip: *const u8, match_ptr: *const u8, iend: *const u8) -> usize {
+    const CHUNK_SIZE: usize = core::mem::size_of::<usize>();
+    let len = (iend as usize) - (ip as usize);
+    if len >= CHUNK_SIZE {
+        // SAFETY: CHUNK_SIZE readable bytes at both pointers per the function
+        // contract (`len >= CHUNK_SIZE`); not const-aligned, so `read_unaligned`.
+        let a = unsafe { core::ptr::read_unaligned(ip.cast::<usize>()) };
+        let b = unsafe { core::ptr::read_unaligned(match_ptr.cast::<usize>()) };
+        let diff = a ^ b;
+        if diff != 0 {
+            return common_bytes(diff);
+        }
+        // SAFETY: the first chunk lies inside `[ip, iend)`, so both pointers
+        // advanced by it keep the contract against the same `iend`.
+        return CHUNK_SIZE
+            + unsafe { count_forward_long(ip.add(CHUNK_SIZE), match_ptr.add(CHUNK_SIZE), iend) };
+    }
+    // SAFETY: the caller's contract, passed on unchanged.
+    unsafe { count_forward_body(ip, match_ptr, iend) }
+}
+
+/// The bytes two equal-position chunks share from their first byte, given
+/// their XOR `diff != 0`: upstream zstd's `ZSTD_NbCommonBytes`.
+#[inline(always)]
+fn common_bytes(diff: usize) -> usize {
+    // Native-endian loads place the input's first byte in the low byte of the
+    // chunk on little-endian and the high byte on big-endian.
+    #[cfg(target_endian = "little")]
+    let common = (diff.trailing_zeros() / 8) as usize;
+    #[cfg(target_endian = "big")]
+    let common = (diff.leading_zeros() / 8) as usize;
+    common
+}
+
+/// [`count_forward`] past a first chunk that matched, out of line.
+///
+/// # Safety
+///
+/// The contract of [`count_forward`].
+#[inline(never)]
+unsafe fn count_forward_long(ip: *const u8, match_ptr: *const u8, iend: *const u8) -> usize {
+    // SAFETY: the caller's contract, passed on unchanged.
+    unsafe { count_forward_body(ip, match_ptr, iend) }
+}
+
+/// The chunk loop and tails of [`count_forward`].
+///
+/// # Safety
+///
+/// The contract of [`count_forward`].
+#[inline(always)]
+unsafe fn count_forward_body(ip: *const u8, match_ptr: *const u8, iend: *const u8) -> usize {
     // The bytes left before `iend`, as a `usize` difference rather than
     // `offset_from`, whose `isize` result is UB past `isize::MAX` (a buffer
     // over 2 GiB on a 32-bit host). Everything below counts in one index `i`
@@ -83,20 +142,7 @@ pub(crate) unsafe fn count_forward(ip: *const u8, match_ptr: *const u8, iend: *c
             let b = unsafe { core::ptr::read_unaligned(match_ptr.add(i).cast::<usize>()) };
             let diff = a ^ b;
             if diff != 0 {
-                // Upstream zstd's `ZSTD_NbCommonBytes` picks `__builtin_ctzll`
-                // (or `ctzl` on 32-bit) on little-endian and `clzll`/`clzl`
-                // on big-endian. Native-endian XOR loads place the first
-                // byte of the input in the LOW byte of the chunk on LE
-                // and the HIGH byte on BE, so "how many common low-order
-                // bytes" translates to `ctz/8` on LE and `clz/8` on BE.
-                // Without the cfg gate, BE targets would report the
-                // common-bytes count from the wrong end of `diff` and
-                // produce wrong match lengths.
-                #[cfg(target_endian = "little")]
-                let common = (diff.trailing_zeros() / 8) as usize;
-                #[cfg(target_endian = "big")]
-                let common = (diff.leading_zeros() / 8) as usize;
-                return i + common;
+                return i + common_bytes(diff);
             }
             i += CHUNK_SIZE;
         }
