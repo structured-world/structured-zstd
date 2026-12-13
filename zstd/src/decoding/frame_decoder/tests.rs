@@ -3927,14 +3927,22 @@ fn every_decode_entry_point_refuses_reserved_sequence_mode_bits() {
     let written = FrameDecoder::new().decode_all(&clean, &mut out).unwrap();
     assert_eq!(&out[..written], expected);
 
+    // With `lsm` the same refusal arrives in the block-located variant, which
+    // carries the failing block's coordinates around the identical cause.
     let is_reserved_modes = |err: &FrameDecoderError, got: u8| {
+        let source = match err {
+            FrameDecoderError::FailedToReadBlockBody(source) => source,
+            #[cfg(feature = "lsm")]
+            FrameDecoderError::FailedToReadBlockBodyAt { source, .. } => source,
+            _ => return false,
+        };
         matches!(
-            err,
-            FrameDecoderError::FailedToReadBlockBody(DecodeBlockContentError::DecompressBlockError(
+            source,
+            DecodeBlockContentError::DecompressBlockError(
                 DecompressBlockError::SequencesHeaderParseError(
                     SequencesHeaderParseError::ReservedBitsSet { got: g }
                 )
-            )) if *g == got
+            ) if *g == got
         )
     };
     for reserved in 1u8..=3 {
