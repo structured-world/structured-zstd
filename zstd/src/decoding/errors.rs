@@ -1596,7 +1596,15 @@ impl core::fmt::Display for LiteralsSectionType {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SequencesHeaderParseError {
-    NotEnoughBytes { need_at_least: u8, got: usize },
+    NotEnoughBytes {
+        need_at_least: u8,
+        got: usize,
+    },
+    /// The Reserved bits (1-0) of `Symbol_Compression_Modes` are not zero
+    /// (RFC 8878 3.1.1.3.2.1); `got` is their value.
+    ReservedBitsSet {
+        got: u8,
+    },
 }
 
 #[cfg(feature = "std")]
@@ -1609,6 +1617,12 @@ impl core::fmt::Display for SequencesHeaderParseError {
                 write!(
                     f,
                     "source must have at least {need_at_least} bytes to parse header; got {got} bytes",
+                )
+            }
+            SequencesHeaderParseError::ReservedBitsSet { got } => {
+                write!(
+                    f,
+                    "Symbol_Compression_Modes reserved bits must be zero; got {got:#04b}",
                 )
             }
         }

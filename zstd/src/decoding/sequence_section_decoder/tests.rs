@@ -666,8 +666,8 @@ mod predefined_table_source_tests {
         maybe_update_fse_tables(&predefined, &[], &mut fse).unwrap();
 
         let mut repeat = SequencesHeader::new();
-        // Modes byte `0xFF`: LL, OF and ML all Repeat.
-        repeat.parse_from_header(&[0x01, 0xFF]).unwrap();
+        // Modes byte `0xFC`: LL, OF and ML all Repeat, reserved bits clear.
+        repeat.parse_from_header(&[0x01, 0xFC]).unwrap();
         maybe_update_fse_tables(&repeat, &[], &mut fse).unwrap();
 
         assert!(core::ptr::eq(fse.ll_table(None), predefined_ll_table()));

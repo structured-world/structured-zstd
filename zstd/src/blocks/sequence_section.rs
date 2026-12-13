@@ -63,6 +63,17 @@ pub enum ModeType {
 }
 
 impl CompressionModes {
+    /// Read the `Symbol_Compression_Modes` byte, refusing it when its Reserved
+    /// bits (1-0) are set: RFC 8878 3.1.1.3.2.1 requires them to be zero, and
+    /// upstream's `ZSTD_decodeSeqHeaders` reports such a block as corrupt.
+    fn parse(byte: u8) -> Result<Self, SequencesHeaderParseError> {
+        let reserved = byte & 0b11;
+        if reserved != 0 {
+            return Err(SequencesHeaderParseError::ReservedBitsSet { got: reserved });
+        }
+        Ok(Self(byte))
+    }
+
     /// Deserialize a two bit mode value into a [ModeType]
     pub fn decode_mode(m: u8) -> ModeType {
         match m {
@@ -127,7 +138,7 @@ impl SequencesHeader {
                     });
                 }
                 self.num_sequences = u32::from(source[0]);
-                self.modes = Some(CompressionModes(source[1]));
+                self.modes = Some(CompressionModes::parse(source[1])?);
                 bytes_read += 2;
             }
             128..=254 => {
@@ -146,7 +157,7 @@ impl SequencesHeader {
                             got: source.len(),
                         });
                     }
-                    self.modes = Some(CompressionModes(source[2]));
+                    self.modes = Some(CompressionModes::parse(source[2])?);
                     bytes_read += 1;
                 }
             }
@@ -158,7 +169,7 @@ impl SequencesHeader {
                     });
                 }
                 self.num_sequences = u32::from(source[1]) + (u32::from(source[2]) << 8) + 0x7F00;
-                self.modes = Some(CompressionModes(source[3]));
+                self.modes = Some(CompressionModes::parse(source[3])?);
                 bytes_read += 4;
             }
         }
@@ -166,3 +177,6 @@ impl SequencesHeader {
         Ok(bytes_read)
     }
 }
+
+#[cfg(test)]
+mod tests;

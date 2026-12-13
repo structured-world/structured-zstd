@@ -3905,6 +3905,76 @@ fn every_decode_entry_point_refuses_the_reserved_descriptor_bit() {
     assert_eq!(decoded, [0xAA, 0xBB, 0xCC]);
 }
 
+/// RFC 8878 3.1.1.3.2.1: a compressed block whose `Symbol_Compression_Modes`
+/// byte has its Reserved bits set is corrupt, and every decode entry point
+/// refuses it with libzstd's `Data corruption detected`. The frame is
+/// `abcdefgh_abcdefgh_abcdefgh_` from `zstd -19 --no-check`; byte 21 is the
+/// modes byte, and the unmodified frame decodes to the 27-byte input.
+#[test]
+fn every_decode_entry_point_refuses_reserved_sequence_mode_bits() {
+    use crate::decoding::StreamingDecoder;
+    use crate::decoding::errors::{
+        DecodeBlockContentError, DecompressBlockError, ErrorCode, SequencesHeaderParseError,
+    };
+    use crate::io::Read;
+
+    let clean = [
+        0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x1B, 0x85, 0x00, 0x00, 0x50, 0x61, 0x62, 0x63, 0x64, 0x65,
+        0x66, 0x67, 0x68, 0x5F, 0x61, 0x01, 0x00, 0x9C, 0x0B, 0x12,
+    ];
+    let expected = b"abcdefgh_abcdefgh_abcdefgh_";
+    let mut out = [0u8; 64];
+    let written = FrameDecoder::new().decode_all(&clean, &mut out).unwrap();
+    assert_eq!(&out[..written], expected);
+
+    // With `lsm` the same refusal arrives in the block-located variant, which
+    // carries the failing block's coordinates around the identical cause.
+    let is_reserved_modes = |err: &FrameDecoderError, got: u8| {
+        let source = match err {
+            FrameDecoderError::FailedToReadBlockBody(source) => source,
+            #[cfg(feature = "lsm")]
+            FrameDecoderError::FailedToReadBlockBodyAt { source, .. } => source,
+            _ => return false,
+        };
+        matches!(
+            source,
+            DecodeBlockContentError::DecompressBlockError(
+                DecompressBlockError::SequencesHeaderParseError(
+                    SequencesHeaderParseError::ReservedBitsSet { got: g }
+                )
+            ) if *g == got
+        )
+    };
+    for reserved in 1u8..=3 {
+        let mut frame = clean;
+        frame[21] = reserved;
+
+        let err = FrameDecoder::new()
+            .decode_all(&frame, &mut out)
+            .unwrap_err();
+        assert!(is_reserved_modes(&err, reserved), "decode_all: {err:?}");
+        assert_eq!(err.code(), ErrorCode::CorruptionDetected);
+        let err = FrameDecoder::new()
+            .decode_from_to(&frame, &mut out)
+            .unwrap_err();
+        assert!(is_reserved_modes(&err, reserved), "decode_from_to: {err:?}");
+
+        let mut decoded = Vec::new();
+        let err = StreamingDecoder::new(&frame[..])
+            .read_to_end(&mut decoded)
+            .expect_err("StreamingDecoder::read_to_end must refuse the reserved bits");
+        let shown = alloc::format!("{err:?}");
+        let inner = err
+            .into_inner()
+            .and_then(|e| e.downcast::<FrameDecoderError>().ok())
+            .unwrap_or_else(|| panic!("not a decode error: {shown}"));
+        assert!(
+            is_reserved_modes(&inner, reserved),
+            "StreamingDecoder::read_to_end: {inner:?}"
+        );
+    }
+}
+
 /// A frame with no declared size whose window descriptor names `1 << log`
 /// bytes, carrying one raw block of `abc`.
 fn frame_with_window_log(log: u8) -> Vec<u8> {

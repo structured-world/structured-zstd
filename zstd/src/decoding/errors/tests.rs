@@ -4,7 +4,7 @@ use super::{
     BlockTypeError, DecodeBlockContentError, DecodeBufferError, DecodeSequenceError,
     DecompressBlockError, DecompressLiteralsError, DictionaryDecodeError, ErrorCode,
     ExecuteSequencesError, FSETableError, FrameDecoderError, FrameDescriptorError,
-    FrameHeaderError, HuffmanTableError, ReadFrameHeaderError,
+    FrameHeaderError, HuffmanTableError, ReadFrameHeaderError, SequencesHeaderParseError,
 };
 
 /// Every decoder failure maps to the libzstd code the C API returns for it, and
@@ -189,6 +189,18 @@ fn block_and_sequence_display_messages_are_specific() {
     assert_eq!(
         DecodeBlockContentError::ExpectedHeaderOfPreviousBlock.to_string(),
         "Can't decode next block body, while expecting to decode the header of the previous block. Results will be nonsense"
+    );
+    assert_eq!(
+        SequencesHeaderParseError::ReservedBitsSet { got: 1 }.to_string(),
+        "Symbol_Compression_Modes reserved bits must be zero; got 0b01"
+    );
+    assert_eq!(
+        SequencesHeaderParseError::NotEnoughBytes {
+            need_at_least: 2,
+            got: 1
+        }
+        .to_string(),
+        "source must have at least 2 bytes to parse header; got 1 bytes"
     );
     assert_eq!(
         DecodeSequenceError::ExtraPadding { skipped_bits: 11 }.to_string(),
