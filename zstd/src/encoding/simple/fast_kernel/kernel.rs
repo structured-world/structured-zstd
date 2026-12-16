@@ -34,6 +34,144 @@ fn slot_value<const TAGGED: bool>(pos: usize, hash: u32) -> u32 {
     }
 }
 
+/// The wire offset (RFC 8878 3.1.1.5) of a hashed match at `offset` after
+/// `literal_len` literals, against the decoder's first two repeat offsets
+/// `rep1` and `rep2`, which it advances as the decoder will: repeat 1 when the
+/// offset is the repeat the literal count names (`rep1` after literals, `rep2`
+/// after none), the offset plus 3 otherwise. Upstream codes every hashed match
+/// as the offset plus 3 (`zstd_fast.c`); naming the repeat is the shorter code
+/// (0.002-0.007% of a frame at negative levels) and costs once per match.
+#[inline(always)]
+pub(crate) fn hashed_off_base(
+    rep1: &mut usize,
+    rep2: &mut usize,
+    offset: usize,
+    literal_len: usize,
+) -> usize {
+    if literal_len != 0 && offset == *rep1 {
+        return 1;
+    }
+    // After no literals repeat 1 names `rep2`, and the decoder swaps the two:
+    // the same rotation as a new offset's.
+    let names_rep2 = literal_len == 0 && offset == *rep2;
+    *rep2 = *rep1;
+    *rep1 = offset;
+    if names_rep2 { 1 } else { offset + 3 }
+}
+
+/// Whether the Fast scans code their sequences against the decoder's repeats
+/// themselves, a pair of their own beside the search's, which saves the block
+/// a recoding pass. On x86 and x86_64 the pair held a register through the
+/// scan loop although the loop never reads it, pushing the table base and the
+/// hash shift to the stack (i686 L-1 10 KiB random 6.5% slower), so there the
+/// scans code against the search's pair, as upstream does, and the block
+/// encoder recodes the block once after it. On aarch64 the registers suffice
+/// and the pass is the dearer of the two (z000033 L-1: 3% more time).
+pub(crate) const SCAN_CODES_DECODER_REPEATS: bool =
+    !cfg!(any(target_arch = "x86", target_arch = "x86_64"));
+
+/// The wire offset of a sequence at `offset` after `literal_len` literals,
+/// `hashed` or a repcode hit: against the decoder's repeats `dec1` and `dec2`
+/// where the scan carries them ([`SCAN_CODES_DECODER_REPEATS`]), otherwise
+/// against the search's, as upstream's store codes it (repeat 1 for the hit,
+/// the offset plus 3 for a hashed match).
+#[inline(always)]
+fn scan_off_base(
+    dec1: &mut usize,
+    dec2: &mut usize,
+    offset: usize,
+    literal_len: usize,
+    hashed: bool,
+) -> usize {
+    if SCAN_CODES_DECODER_REPEATS {
+        hashed_off_base(dec1, dec2, offset, literal_len)
+    } else if hashed {
+        offset + 3
+    } else {
+        1
+    }
+}
+
+/// The scan's window floor as a probe reads it. On i686 the loop has no
+/// register for it: LLVM loaded it from its stack slot for the first probe,
+/// held it across the probe's two tests, then stored it back into the same
+/// slot, so every iteration's load waited on the last one's store though the
+/// value never changes. Read through a volatile load from where it lives, it
+/// is loaded at each probe and never stored. Elsewhere it stays a register.
+#[inline(always)]
+fn probe_floor(floor: &u32) -> u32 {
+    if cfg!(target_arch = "x86") {
+        // SAFETY: a shared reference is valid for a read.
+        unsafe { core::ptr::read_volatile(floor) }
+    } else {
+        *floor
+    }
+}
+
+/// The slot `hash` names in the table at `table`.
+///
+/// # Safety
+/// `hash` comes from `hash_ptr_raw` at the table's width, so the slot is in it.
+#[inline(always)]
+unsafe fn slot_at<const TAGGED: bool>(table: *mut u32, hash: u32) -> *mut u32 {
+    unsafe { table.add(slot_index::<TAGGED>(hash)) }
+}
+
+/// Whether the scan carries a bare table's slots as addresses. On i686 a
+/// store or load then needs neither the table base nor the index, two stack
+/// reloads each in a loop where neither stays in a register. On x86_64 both
+/// stay in registers, and the carried addresses cost the random-input scan
+/// about five instructions per probe (1 MiB L-1, callgrind).
+const CARRY_SLOT_ADDRESS: bool = cfg!(target_arch = "x86");
+
+/// Whether the foot of the scan body tests `ip2` once against the nearer of
+/// the step's next widening and the scan's end, and makes upstream's two
+/// tests only past it, in the scan of an `mls`-byte hash. The joined bound
+/// pays below a 6-byte hash: on i686 the two tests apart cost the loop a stack
+/// reload and a branch each (L-1 1 KiB random: 9% more cycles), and on aarch64
+/// random input up to 256 KiB runs 1.2% fewer cycles. From a 6-byte hash on,
+/// which the larger inputs use, the step widens at every other iteration once
+/// it passes half of `K_STEP_INCR` on input with no match, so the joined bound
+/// takes its slow path there and tests both again (i686 L-1 1 MiB random: 1.1%
+/// more instructions; aarch64 512 KiB: 2.6% more cycles). On x86_64 the two
+/// tests stay separate at every width, as upstream's.
+const fn joined_step_bound(mls: u32) -> bool {
+    !cfg!(target_arch = "x86_64") && mls < 6
+}
+
+/// What the scan carries for a hash's slot: the slot itself in a bare table
+/// where [`CARRY_SLOT_ADDRESS`] holds. A tagged table needs the hash anyway
+/// (its tag), so it keeps only that and carries nothing here, as does every
+/// table where the slot is cheaper to address from the hash.
+///
+/// # Safety
+/// As [`slot_at`].
+#[inline(always)]
+unsafe fn carry_slot<const TAGGED: bool>(table: *mut u32, hash: u32) -> *mut u32 {
+    if TAGGED || !CARRY_SLOT_ADDRESS {
+        table
+    } else {
+        unsafe { slot_at::<TAGGED>(table, hash) }
+    }
+}
+
+/// The slot of `hash`, from what [`carry_slot`] carried for it.
+///
+/// # Safety
+/// `carried` is [`carry_slot`] of the same `table` and `hash`.
+#[inline(always)]
+unsafe fn carried_slot<const TAGGED: bool>(
+    table: *mut u32,
+    carried: *mut u32,
+    hash: u32,
+) -> *mut u32 {
+    if TAGGED || !CARRY_SLOT_ADDRESS {
+        unsafe { slot_at::<TAGGED>(table, hash) }
+    } else {
+        carried
+    }
+}
+
 /// Whether `entry` was stored under the same tag as `hash`; always in an
 /// untagged table.
 #[inline(always)]
@@ -231,12 +369,12 @@ trait ScanWindow: Copy {
     /// `index` is in the window, four bytes before its end.
     unsafe fn cand_read32(self, index: usize) -> u32;
 
-    /// [`Self::cand_read32`] when `in_range`, else four bytes no input
-    /// position equals in practice; the caller re-tests `in_range`.
+    /// [`Self::cand_read32`] when `in_range`, else the four bytes at `dummy`;
+    /// the caller re-tests `in_range`, so they need only be readable.
     ///
     /// # Safety
-    /// As [`Self::cand_read32`] when `in_range`.
-    unsafe fn cand_read32_or_dummy(self, index: usize, in_range: bool) -> u32;
+    /// As [`Self::cand_read32`] when `in_range`; `dummy` has four readable bytes.
+    unsafe fn cand_read32_or_dummy(self, index: usize, in_range: bool, dummy: *const u8) -> u32;
 
     /// The candidate byte at `index`.
     ///
@@ -278,14 +416,10 @@ impl ScanWindow for IndexBase {
     }
 
     #[inline(always)]
-    unsafe fn cand_read32_or_dummy(self, index: usize, in_range: bool) -> u32 {
+    unsafe fn cand_read32_or_dummy(self, index: usize, in_range: bool, dummy: *const u8) -> u32 {
         // One address select and one load, the shape upstream's
         // `ZSTD_match4Found_cmov` has, which LLVM lowers to a `cmov`.
-        let addr = if in_range {
-            self.add(index)
-        } else {
-            CMOV_DUMMY.as_ptr()
-        };
+        let addr = if in_range { self.add(index) } else { dummy };
         unsafe { read32(addr) }
     }
 
@@ -349,13 +483,9 @@ impl ScanWindow for SplitWindow {
     }
 
     #[inline(always)]
-    unsafe fn cand_read32_or_dummy(self, index: usize, in_range: bool) -> u32 {
+    unsafe fn cand_read32_or_dummy(self, index: usize, in_range: bool, dummy: *const u8) -> u32 {
         let segment = self.segment(index);
-        let addr = core::hint::select_unpredictable(
-            in_range,
-            segment.wrapping_add(index),
-            CMOV_DUMMY.as_ptr(),
-        );
+        let addr = core::hint::select_unpredictable(in_range, segment.wrapping_add(index), dummy);
         unsafe { read32(addr) }
     }
 
@@ -395,7 +525,7 @@ impl ScanWindow for SplitWindow {
 ///
 /// # Safety
 ///
-/// - `ip` MUST point to ≥ 4 readable bytes (the kernel only calls
+/// - `ip` MUST point to ≥ 5 readable bytes (the kernel only calls
 ///   this when ip0..ip3 stay within `iend - HASH_READ_SIZE`).
 /// - `base` MUST be the start of the same buffer the kernel scans.
 ///   For an in-window `match_idx >= prefix_start_index`,
@@ -456,15 +586,14 @@ unsafe fn match_found<const USE_CMOV: bool, W: ScanWindow>(
 
     if USE_CMOV {
         // Upstream zstd cmov variant (`ZSTD_match4Found_cmov`): pick either
-        // `base + match_pos` or `CMOV_DUMMY` based on the prefix
-        // filter, then AND with an explicit `in_range` predicate.
-        // The compiler typically lowers the if-expression to a
-        // `cmov` on x86_64 (the "cmov" name reflects that target —
-        // we don't enforce the lowering, since LLVM is free to use
-        // a branch where it predicts well). The dummy compare alone
-        // is NOT enough — if `read32(ip)` happens to equal
-        // `CMOV_DUMMY` (rare but reachable), the out-of-window
-        // match would otherwise slip through.
+        // `base + match_pos` or a dummy based on the prefix filter, then
+        // AND with an explicit `in_range` predicate, which makes any
+        // readable dummy correct. Upstream reads a static buffer, as x86_64
+        // does here (a rip-relative lea); on i686 a static's address is a GOT
+        // load and a stack slot per probe, so it reads the bytes one past
+        // `ip`, an address already in hand (instructions -2..-4% at L-1/L1
+        // on random frames). Those bytes equal `ip`'s on a run, where the
+        // out-of-window candidate then costs the second test.
         //
         // The two tests end up as branches once this is inlined, so their
         // order decides what is predicted: the bytes rarely match, and the
@@ -474,10 +603,15 @@ unsafe fn match_found<const USE_CMOV: bool, W: ScanWindow>(
         // LLVM branched on the floor first and that was the scan's most
         // mispredicted branch.
         // SAFETY: both candidate addresses have ≥ 4 readable bytes
-        // (CMOV_DUMMY is exactly 4 bytes; base+match_pos has ≥ 4
-        // by the bounds check above).
+        // (`ip` has ≥ 8 by the caller's contract, so `ip + 1` has 4;
+        // base+match_pos has ≥ 4 by the bounds check above).
         let in_range = match_idx >= prefix_start_index;
-        if unsafe { read32(ip) != window.cand_read32_or_dummy(match_pos, in_range) } {
+        let dummy = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+            ip.wrapping_add(1)
+        } else {
+            CMOV_DUMMY.as_ptr()
+        };
+        if unsafe { read32(ip) != window.cand_read32_or_dummy(match_pos, in_range, dummy) } {
             return false;
         }
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
@@ -495,8 +629,36 @@ unsafe fn match_found<const USE_CMOV: bool, W: ScanWindow>(
     }
 }
 
-/// Output of [`compress_block_fast`] — the new repcode pair to thread
-/// through the next block's invocation, plus the number of literal
+/// Where a Fast scan stores its sequences, upstream's `ZSTD_storeSeq` target.
+/// The block encoder hands the scans a cursor into its sequence buffer, so a
+/// store is a write and an advance; any closure taking [`Sequence`]s is a sink
+/// as well.
+pub(crate) trait FastSink {
+    /// One sequence: `literal_len` literals, then `match_len` bytes matched at
+    /// the wire offset `off_base` (RFC 8878 3.1.1.5).
+    fn triple(&mut self, literal_len: usize, off_base: usize, match_len: usize);
+    /// The block's trailing literals, reported once, after its last sequence.
+    fn literals(&mut self, len: usize);
+}
+
+impl<F: FnMut(Sequence)> FastSink for F {
+    #[inline(always)]
+    fn triple(&mut self, literal_len: usize, off_base: usize, match_len: usize) {
+        self(Sequence::Triple {
+            literal_len,
+            offset: off_base,
+            match_len,
+        })
+    }
+
+    #[inline(always)]
+    fn literals(&mut self, len: usize) {
+        self(Sequence::Literals { len })
+    }
+}
+
+/// Output of [`compress_block_fast`]: the decoder's first two repeat
+/// offsets once the block's sequences are applied, plus the number of literal
 /// bytes left at the tail (the caller emits these as a trailing
 /// `Sequence::Literals` so the encoder pipeline can flush the block).
 pub(crate) struct FastBlockResult {
@@ -529,12 +691,11 @@ pub(crate) struct FastBlockResult {
 ///     `match_pos > window_low` bound.
 /// - `hash_table`: the encoder's `FastHashTable`. Mutated in place;
 ///   entries are absolute indices into `data`.
-/// - `rep`: incoming `[rep_offset1, rep_offset2]` from the previous
-///   block. Returned updated in `FastBlockResult.rep`.
+/// - `rep`: the decoder's first two repeat offsets at the block's start.
+///   Returned in `FastBlockResult.rep` as they stand after it.
 /// - `step_size`: upstream zstd `stepSize = targetLength + !(targetLength) + 1`
 ///   (min 2). Drives the initial step in the 4-cursor skip schedule.
-/// - `handle_sequence`: closure that the kernel invokes once per
-///   emitted `Sequence` — equivalent to upstream zstd's `ZSTD_storeSeq`.
+/// - `sink`: where each sequence is stored, upstream zstd's `ZSTD_storeSeq`.
 ///
 /// # Preconditions / algorithm invariants
 ///
@@ -592,7 +753,12 @@ pub(crate) struct FastBlockResult {
 /// # Sequence emission contract
 ///
 /// The kernel emits ONLY `Sequence::Triple` callbacks — one per
-/// emitted match (repcode or explicit). Each `Triple` carries the
+/// emitted match (repcode or explicit). A `Triple`'s `offset` is the
+/// sequence's wire offset (RFC 8878 3.1.1.5) against `rep`: 1 for a
+/// repcode hit (`rep[0]` after literals, `rep[1]` after none), the match
+/// offset plus 3 for a hashed match, as upstream's `ZSTD_storeSeq` call
+/// sites store them. `rep` must therefore be the decoder's first two repeat
+/// offsets at the block's start. Each `Triple` carries the
 /// literal-run that precedes the match in its `literals` field, so
 /// the kernel never needs a separate `Sequence::Literals` mid-block
 /// call. The trailing bytes from the last anchor to the end of
@@ -655,7 +821,72 @@ pub(crate) fn compress_block_fast<const MLS: u32, const USE_CMOV: bool, const TA
     hash_table: &mut FastHashTable,
     rep: [u32; 2],
     step_size: usize,
-    handle_sequence: impl FnMut(Sequence),
+    sink: &mut impl FastSink,
+) -> FastBlockResult {
+    compress_block_fast_impl::<MLS, USE_CMOV, TAGGED>(
+        data,
+        origin,
+        block_start,
+        bounds,
+        hash_table,
+        rep,
+        step_size,
+        sink,
+    )
+}
+
+/// [`compress_block_fast`] built with BMI2, for a CPU the encoder's tier
+/// says has it: the scan's hash shift (`shrx`) then takes any register, where
+/// the baseline shift needs `%cl` and spills it in the register-saturated
+/// scan loop.
+///
+/// # Safety
+/// The CPU must support BMI1 and BMI2.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    feature = "kernel-avx2"
+))]
+#[target_feature(enable = "bmi1,bmi2")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn compress_block_fast_bmi2<
+    const MLS: u32,
+    const USE_CMOV: bool,
+    const TAGGED: bool,
+>(
+    data: &[u8],
+    origin: usize,
+    block_start: usize,
+    bounds: PrefixBounds,
+    hash_table: &mut FastHashTable,
+    rep: [u32; 2],
+    step_size: usize,
+    sink: &mut impl FastSink,
+) -> FastBlockResult {
+    compress_block_fast_impl::<MLS, USE_CMOV, TAGGED>(
+        data,
+        origin,
+        block_start,
+        bounds,
+        hash_table,
+        rep,
+        step_size,
+        sink,
+    )
+}
+
+/// The body of [`compress_block_fast`], inlined into each build of it.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn compress_block_fast_impl<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool>(
+    data: &[u8],
+    origin: usize,
+    block_start: usize,
+    bounds: PrefixBounds,
+    hash_table: &mut FastHashTable,
+    rep: [u32; 2],
+    step_size: usize,
+    sink: &mut impl FastSink,
 ) -> FastBlockResult {
     // Every read lies at or past the window floor, so none reaches before
     // `data` when the floor is past `origin`.
@@ -679,7 +910,7 @@ pub(crate) fn compress_block_fast<const MLS: u32, const USE_CMOV: bool, const TA
         hash_table,
         rep,
         step_size,
-        handle_sequence,
+        sink,
     )
 }
 
@@ -708,7 +939,7 @@ pub(crate) fn compress_block_fast_split<
     hash_table: &mut FastHashTable,
     rep: [u32; 2],
     step_size: usize,
-    handle_sequence: impl FnMut(Sequence),
+    sink: &mut impl FastSink,
 ) -> FastBlockResult {
     // `dict` is the dictionary's `dict_len` bytes and the input's first ones
     // after them (`SEAM_PAD`, or the whole input when it is shorter): every
@@ -746,7 +977,7 @@ pub(crate) fn compress_block_fast_split<
         hash_table,
         rep,
         step_size,
-        handle_sequence,
+        sink,
     )
 }
 
@@ -762,7 +993,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
     hash_table: &mut FastHashTable,
     rep: [u32; 2],
     step_size: usize,
-    mut handle_sequence: impl FnMut(Sequence),
+    sink: &mut impl FastSink,
 ) -> FastBlockResult {
     // Everything below counts in upstream's index: a position of the window
     // plus the table's bias, so what earlier frames stored lies under the floor
@@ -877,10 +1108,17 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
     // an offset is below `data.len() <= u32::MAX`.
     let mut rep_offset1 = rep[0] as usize;
     let mut rep_offset2 = rep[1] as usize;
-    // Upstream zstd stashes the repcodes when they're out of range for the
-    // current block and restores them at `_cleanup`. For phase 1 we
-    // mirror the same save/restore so cross-block repcode history
-    // stays correct.
+    // The two above are the search's repeats, rotated on every hashed match
+    // as upstream rotates them; these are the decoder's, which the sequences
+    // are coded against (`hashed_off_base`) and which the block hands on where
+    // the scan carries them (`SCAN_CODES_DECODER_REPEATS`). They part when a
+    // hashed match equals the repeat its literal count names.
+    let mut dec_rep1 = rep[0] as usize;
+    let mut dec_rep2 = rep[1] as usize;
+    // Upstream zstd drops a repcode out of range for the current block from
+    // the search and restores it at `_cleanup` (`zstd_fast.c:240-244`); the
+    // decoder never dropped it. Where the scan reports the search's pair, it
+    // restores them the same way.
     let mut offset_saved1: usize = 0;
     let mut offset_saved2: usize = 0;
     {
@@ -935,8 +1173,10 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
     // loop's `get`/`put`/hash compute don't re-read the `Vec` header / the
     // `hash_log` field through `&mut FastHashTable` on every access (see
     // `FastHashTable::hot_state`). The table is fixed-size for the frame, so
-    // the slice ptr stays valid for the whole loop.
+    // the slice ptr stays valid for the whole loop. Every access below goes
+    // through the one raw pointer, so carried slot pointers stay valid.
     let (table, hlog) = hash_table.hot_state();
+    let table = table.as_mut_ptr();
     // A tagged table hashes `TAG_BITS` wider: the top `hlog` bits are the
     // slot, the rest the tag.
     let hlog = hlog + tag_shift::<TAGGED>();
@@ -961,15 +1201,20 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         if ip2 + 1 > ilimit {
             break;
         }
-
+        // Where [`joined_step_bound`] holds: the nearer of the two positions
+        // the foot of the body tests `ip2` against, the step's next widening
+        // and the scan's end.
+        let mut bound = next_step.min(ilimit);
         // Hash precomputation for ip0 + ip1 (upstream zstd lines 261-262).
         // SAFETY: ip0, ip1 < ilimit = iend - 8, so ≥ 8 readable
         // bytes at each `base + ip*`. MLS ≤ 8 matches hash_ptr's
         // contract.
         let mut hash0 = unsafe { hash_ptr_raw::<MLS>(base.at(ip0), hlog) };
         let mut hash1 = unsafe { hash_ptr_raw::<MLS>(base.at(ip0 + 1), hlog) };
+        let mut slot0 = unsafe { carry_slot::<TAGGED>(table, hash0) };
+        let mut slot1 = unsafe { carry_slot::<TAGGED>(table, hash1) };
         // The slot word probed for the current ip0, tagged or bare.
-        let mut match_idx = unsafe { *table.get_unchecked(slot_index::<TAGGED>(hash0)) };
+        let mut match_idx = unsafe { *carried_slot::<TAGGED>(table, slot0, hash0) };
         ktrace!(
             "OUTER ip0={} ip1={} ip2={} ip3={} step={} hash0={} hash1={} match_idx={} rep1={} rep2={}",
             ip0,
@@ -1014,25 +1259,34 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                 current0: usize,
             },
         }
+        // SAFETY of every slot access below: `slot0`/`slot1` are
+        // `carry_slot` of `hash0`/`hash1`, kept in step with them; a hash comes
+        // from hash_ptr ⇒ in-bounds; ip0 ≤ u32::MAX by the entry-point cap.
+        // Start the scan loop on a 64-byte line. Where it fell decided whether
+        // its branches aliased in the predictor (random 10 KiB at L-1: twice the
+        // mispredicts, 2.3% slower than a 64-byte start). Placed before the loop,
+        // the padding runs once per match, not once per position.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::asm!(".p2align 6", options(nomem, nostack, preserves_flags))
+        };
         let found: Option<MatchFound> = loop {
-            // Writeback hash for ip0 (upstream zstd line 272). Upstream zstd writes
-            // BEFORE the rep probe so the hash table reflects ip0
-            // even if the iteration's match comes from rep at ip2.
-            // SAFETY: hash0 from hash_ptr ⇒ in-bounds; ip0 ≤ u32::MAX
-            // by the entry-point cap.
+            // Writeback hash for ip0 (upstream zstd line 272), before the rep
+            // probe so the table holds ip0 even when the match is the rep at ip2.
             ktrace!("PUT hash0={} pos={} (iter-start)", hash0, ip0);
             unsafe {
-                *table.get_unchecked_mut(slot_index::<TAGGED>(hash0)) =
-                    slot_value::<TAGGED>(ip0, hash0)
+                *carried_slot::<TAGGED>(table, slot0, hash0) = slot_value::<TAGGED>(ip0, hash0)
             };
 
-            // Repcode-at-ip2 check (upstream zstd line 268-275). An invalid
-            // repcode leaves as a branch before either load: zero only until
-            // the block's first match, so it predicts.
+            // Repcode-at-ip2 check (upstream zstd `zstd_fast.c:270`). Upstream
+            // joins the two tests with a bitwise and; here a zero repcode
+            // leaves before either load. It stays zero until the block's first
+            // match, so the branch predicts, and on input with no match (a
+            // random block) it skips both loads at every position, where the
+            // joined form cost 18% more instructions at negative levels.
             // SAFETY: ip2 < ilimit ⇒ ≥ 4 readable bytes at ip2; with
-            // rep_offset1 > 0 the save/restore prologue ensures
-            // `ip2 - rep_offset1 >= prefix_start_index >= 1`, so the
-            // backward read stays in-bounds.
+            // rep_offset1 > 0 the prologue, which drops a repeat reaching past
+            // the window from the search, keeps `ip2 - rep_offset1` inside it.
             if rep_offset1 > 0
                 && unsafe { read32(base.at(ip2)) == base.cand_read32(ip2 - rep_offset1) }
             {
@@ -1041,7 +1295,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                 // Upstream zstd's `mLength = ip0[-1] == match0[-1]` is a
                 // single-byte extension with implicit `new_ip >
                 // anchor` AND `match > prefix` checks via the
-                // prologue's save/restore on rep_offset1.
+                // prologue's window check on rep_offset1.
                 let mut new_ip = ip2;
                 let mut match0 = new_ip - rep_offset1;
                 let mut m_len: usize = 4;
@@ -1058,10 +1312,14 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                 // data.len()`. Both indices are in bounds, so the raw
                 // single-byte loads replace bounds-checked indexing on
                 // the hot backward-extension path. `base == data.as_ptr()`.
-                if new_ip > anchor
-                    && match0 > window_low as usize
-                    && unsafe { *base.at(new_ip - 1) == base.cand_byte(match0 - 1) }
-                {
+                // Neither bound can fail, so neither is tested (upstream zstd
+                // `zstd_fast.c:273` reads `ip0[-1] == match0[-1]` outright):
+                // `ip2` stands at least two past `ip0 >= anchor`, and a valid
+                // repcode reaches back no further than `ip0 - window_low` at
+                // the block's start (the prologue zeroes one that does) or
+                // than the start of a match already inside the window.
+                debug_assert!(new_ip > anchor && match0 > window_low as usize);
+                if unsafe { *base.at(new_ip - 1) == base.cand_byte(match0 - 1) } {
                     new_ip -= 1;
                     match0 -= 1;
                     m_len += 1;
@@ -1071,7 +1329,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                 // the match's forward extension. Upstream zstd lines 286-287.
                 ktrace!("PUT hash1={} pos={} (rep-emit post)", hash1, ip0 + 1);
                 unsafe {
-                    *table.get_unchecked_mut(slot_index::<TAGGED>(hash1)) =
+                    *carried_slot::<TAGGED>(table, slot1, hash1) =
                         slot_value::<TAGGED>(ip0 + 1, hash1)
                 };
                 ktrace!(
@@ -1099,7 +1357,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                     base.at(ip0),
                     base,
                     match_pos,
-                    prefix_start_index,
+                    probe_floor(&prefix_start_index),
                     tag_matches::<TAGGED>(match_idx, hash0),
                 )
             } {
@@ -1107,7 +1365,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                 // search resumption). Upstream zstd line 296.
                 ktrace!("PUT hash1={} pos={} (explicit1 post)", hash1, ip0 + 1);
                 unsafe {
-                    *table.get_unchecked_mut(slot_index::<TAGGED>(hash1)) =
+                    *carried_slot::<TAGGED>(table, slot1, hash1) =
                         slot_value::<TAGGED>(ip0 + 1, hash1)
                 };
                 ktrace!(
@@ -1128,18 +1386,19 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             // the CURRENT ip2 (before the cursor shift below), which
             // becomes the new ip1 — so post-shift `hash1` matches
             // the new `ip1`, NOT the new `ip2`.
-            match_idx = unsafe { *table.get_unchecked(slot_index::<TAGGED>(hash1)) };
+            match_idx = unsafe { *carried_slot::<TAGGED>(table, slot1, hash1) };
             hash0 = hash1;
+            slot0 = slot1;
             hash1 = unsafe { hash_ptr_raw::<MLS>(base.at(ip2), hlog) };
+            slot1 = unsafe { carry_slot::<TAGGED>(table, hash1) };
             // Upstream's `ip0 = ip1; ip1 = ip2; ip2 = ip3`: from here to the
             // second shift its `ip1` is `ip2` and its `ip2` is `ip2 + 1`.
             ip0 += 1;
 
-            // Writeback for new ip0. Upstream zstd lines 314-315.
+            // Writeback for new ip0 (upstream zstd lines 314-315).
             ktrace!("PUT hash0={} pos={} (post-shift1)", hash0, ip0);
             unsafe {
-                *table.get_unchecked_mut(slot_index::<TAGGED>(hash0)) =
-                    slot_value::<TAGGED>(ip0, hash0)
+                *carried_slot::<TAGGED>(table, slot0, hash0) = slot_value::<TAGGED>(ip0, hash0)
             };
 
             // Second explicit-match probe at the shifted ip0
@@ -1151,7 +1410,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                     base.at(ip0),
                     base,
                     match_pos,
-                    prefix_start_index,
+                    probe_floor(&prefix_start_index),
                     tag_matches::<TAGGED>(match_idx, hash0),
                 )
             } {
@@ -1161,7 +1420,7 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                 if step <= 4 {
                     ktrace!("PUT hash1={} pos={} (explicit2 post, step<=4)", hash1, ip2);
                     unsafe {
-                        *table.get_unchecked_mut(slot_index::<TAGGED>(hash1)) =
+                        *carried_slot::<TAGGED>(table, slot1, hash1) =
                             slot_value::<TAGGED>(ip2, hash1)
                     };
                 }
@@ -1182,9 +1441,11 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             // shift is the one that advances ip2/ip3 by `step`
             // rather than by 1; this is where the step-skip kicks
             // in. Upstream zstd lines 329-339.
-            match_idx = unsafe { *table.get_unchecked(slot_index::<TAGGED>(hash1)) };
+            match_idx = unsafe { *carried_slot::<TAGGED>(table, slot1, hash1) };
             hash0 = hash1;
+            slot0 = slot1;
             hash1 = unsafe { hash_ptr_raw::<MLS>(base.at(ip2 + 1), hlog) };
+            slot1 = unsafe { carry_slot::<TAGGED>(table, hash1) };
             // Upstream's `ip0 = ip1; ip1 = ip2; ip2 = ip0 + step;
             // ip3 = ip1 + step`, which leaves `ip1 == ip0 + 1` and
             // `ip3 == ip2 + 1` again. Cannot wrap, by the bound given at the
@@ -1192,32 +1453,39 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             ip0 = ip2;
             ip2 = ip0 + step;
 
-            // Step-doubling: upstream zstd lines 342-347. Drives the
-            // kSearchStrength-based acceleration on incompressible
-            // regions.
-            if ip2 >= next_step {
-                step += 1;
-                debug_assert!(
-                    step <= MAX_STEP_SIZE + data_len / K_STEP_INCR + 1,
-                    "scan step {step} past the bound that keeps position sums from wrapping"
-                );
-                // Upstream zstd `zstd_fast.c:344-345`: the widening step jumps
-                // ahead of the lines the scan has pulled in, so warm the next
-                // two. A prefetch never faults, and `wrapping_add` keeps an
-                // address past the buffer end a plain value, not a pointer
-                // offset out of bounds.
-                crate::decoding::prefetch::prefetch_l1_at(base.at(ip0 + 1 + 64));
-                crate::decoding::prefetch::prefetch_l1_at(base.at(ip0 + 1 + 128));
-                next_step += K_STEP_INCR;
-            }
+            // Below `bound` neither test below can pass (see
+            // [`joined_step_bound`]); elsewhere both run, as upstream's.
+            if !const { joined_step_bound(MLS) } || ip2 >= bound {
+                // Step-doubling: upstream zstd lines 342-347. Drives the
+                // kSearchStrength-based acceleration on incompressible
+                // regions.
+                if ip2 >= next_step {
+                    step += 1;
+                    debug_assert!(
+                        step <= MAX_STEP_SIZE + data_len / K_STEP_INCR + 1,
+                        "scan step {step} past the bound that keeps position sums from wrapping"
+                    );
+                    // Upstream zstd `zstd_fast.c:344-345`: the widening step
+                    // jumps ahead of the lines the scan has pulled in, so warm
+                    // the next two. A prefetch never faults, and
+                    // `wrapping_add` keeps an address past the buffer end a
+                    // plain value, not a pointer offset out of bounds.
+                    crate::decoding::prefetch::prefetch_l1_at(base.at(ip0 + 1 + 64));
+                    crate::decoding::prefetch::prefetch_l1_at(base.at(ip0 + 1 + 128));
+                    next_step += K_STEP_INCR;
+                }
 
-            // do-while termination: if ip3 walks past ilimit, drain.
-            if ip2 + 1 > ilimit {
-                break None;
+                // do-while termination: if ip3 walks past ilimit, drain.
+                if ip2 + 1 > ilimit {
+                    break None;
+                }
+                if const { joined_step_bound(MLS) } {
+                    bound = next_step.min(ilimit);
+                }
             }
         };
 
-        // _cleanup path: drain to the post-loop save/restore.
+        // _cleanup path: drain to the block's result.
         let Some(found) = found else {
             break 'restart;
         };
@@ -1233,13 +1501,20 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             MatchFound::Rep { current0, .. } => current0,
             MatchFound::Explicit { current0, .. } => current0,
         };
-        let (mut match_ip, mut match_pos, mut m_len, offset, is_rep) = match found {
+        // A repcode hit's wire offset (RFC 8878 3.1.1.5) is repeat 1, as
+        // upstream's store codes it (`zstd_fast.c`). A hashed match is the
+        // offset plus 3 against the search's repeats, rotated here, before the
+        // backward walk, as upstream stores it (lines 381-383); against the
+        // decoder's (`SCAN_CODES_DECODER_REPEATS`) its code waits for the
+        // literal count. The i686 loop keeps this shape: moving the rotation
+        // past the walk cost it 12% more instructions at L-1 10 KiB.
+        let (mut match_ip, mut match_pos, mut m_len, search_off_base, is_rep) = match found {
             MatchFound::Rep {
                 new_ip,
                 match0,
                 m_len,
                 current0: _,
-            } => (new_ip, match0, m_len, rep_offset1, true),
+            } => (new_ip, match0, m_len, 1, true),
             MatchFound::Explicit {
                 new_ip,
                 match_idx,
@@ -1260,15 +1535,11 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                      hash table holds forward-pointing entry — driver/test broke writeback ordering"
                 );
                 let offset = new_ip - match_pos;
-                // Rotate the rep stack ahead of backward extension
-                // — upstream zstd stores the offset BEFORE the backward
-                // walk (lines 381-383). This way the explicit-match
-                // path's backward extension is bounded by the
-                // anchor + prefix_start_index pair; subsequent
-                // iterations get a tighter rep_offset1.
-                rep_offset2 = rep_offset1;
-                rep_offset1 = offset;
-                (new_ip, match_pos, 4usize, offset, false)
+                if !SCAN_CODES_DECODER_REPEATS {
+                    rep_offset2 = rep_offset1;
+                    rep_offset1 = offset;
+                }
+                (new_ip, match_pos, 4usize, offset + 3, false)
             }
         };
 
@@ -1286,8 +1557,9 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             // both single-byte loads are in bounds. Raw loads replace
             // bounds-checked indexing on the hot backward-extension loop.
             // `base == data.as_ptr()`.
-            while match_ip > anchor
-                && match_pos > window_low as usize
+            // The two bounds as one test, as upstream zstd joins them with `&`
+            // (`zstd_fast.c:382`): one branch per step instead of two.
+            while ((match_ip > anchor) & (match_pos > window_low as usize))
                 && unsafe { *base.at(match_ip - 1) == base.cand_byte(match_pos - 1) }
             {
                 match_ip -= 1;
@@ -1303,12 +1575,23 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         m_len += forward;
 
         // Emit. The backward-extension loop above stops at `match_ip ==
-        // anchor` (or a byte mismatch), so `anchor <= match_ip`.
-        handle_sequence(Sequence::Triple {
-            literal_len: match_ip - anchor,
-            offset,
-            match_len: m_len,
-        });
+        // anchor` (or a byte mismatch), so `anchor <= match_ip`. A repcode
+        // hit lies past the anchor (the probe sits two bytes in and steps back
+        // at most one). The backward walk moves the offset of neither kind.
+        // Against the decoder's repeats the search rotates its own here, on a
+        // hashed match whatever repeat it equals, as upstream does.
+        debug_assert!(!is_rep || match_ip > anchor);
+        let off_base = if SCAN_CODES_DECODER_REPEATS {
+            let offset = match_ip - match_pos;
+            if !is_rep {
+                rep_offset2 = rep_offset1;
+                rep_offset1 = offset;
+            }
+            hashed_off_base(&mut dec_rep1, &mut dec_rep2, offset, match_ip - anchor)
+        } else {
+            search_off_base
+        };
+        sink.triple(match_ip - anchor, off_base, m_len);
 
         ip0 = match_ip + m_len;
         anchor = ip0;
@@ -1336,14 +1619,10 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
             let current0_plus_2 = current0 + 2;
             let h_fwd = unsafe { hash_ptr_raw::<MLS>(base.at(current0_plus_2), hlog) };
             unsafe {
-                *table.get_unchecked_mut(slot_index::<TAGGED>(h_fwd)) =
-                    slot_value::<TAGGED>(current0_plus_2, h_fwd)
+                *slot_at::<TAGGED>(table, h_fwd) = slot_value::<TAGGED>(current0_plus_2, h_fwd)
             };
             let h_back = unsafe { hash_ptr_raw::<MLS>(base.at(ip0 - 2), hlog) };
-            unsafe {
-                *table.get_unchecked_mut(slot_index::<TAGGED>(h_back)) =
-                    slot_value::<TAGGED>(ip0 - 2, h_back)
-            };
+            unsafe { *slot_at::<TAGGED>(table, h_back) = slot_value::<TAGGED>(ip0 - 2, h_back) };
 
             // Repcode-2 inner loop. Upstream zstd swaps rep1 / rep2 on each
             // hit so the just-found offset becomes the new rep1.
@@ -1367,19 +1646,13 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
 
                 // Hash refill at ip0 (upstream zstd line 415).
                 let h_at = unsafe { hash_ptr_raw::<MLS>(base.at(ip0), hlog) };
-                unsafe {
-                    *table.get_unchecked_mut(slot_index::<TAGGED>(h_at)) =
-                        slot_value::<TAGGED>(ip0, h_at)
-                };
+                unsafe { *slot_at::<TAGGED>(table, h_at) = slot_value::<TAGGED>(ip0, h_at) };
 
-                // Emit a lit_len=0 rep1 sequence: this branch runs with
+                // Emit a lit_len=0 sequence: this branch runs with
                 // `anchor == ip0`, set by the emit before it.
                 debug_assert_eq!(anchor, ip0);
-                handle_sequence(Sequence::Triple {
-                    literal_len: 0,
-                    offset: r_off,
-                    match_len: r_len,
-                });
+                let off_base = scan_off_base(&mut dec_rep1, &mut dec_rep2, r_off, 0, false);
+                sink.triple(0, off_base, r_len);
 
                 ip0 += r_len;
                 anchor = ip0;
@@ -1394,30 +1667,30 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         continue 'restart;
     }
 
-    // Repcode save/restore: if `rep_offset1` came in invalid
-    // (offset_saved1 != 0) and finished valid (rep_offset1 != 0),
-    // then the upstream zstd-saved offset becomes the new rep[1]. Mirrors
-    // `offsetSaved2 = ((offsetSaved1 != 0) && (rep_offset1 != 0)) ?
-    // offsetSaved1 : offsetSaved2;`.
-    if offset_saved1 != 0 && rep_offset1 != 0 {
-        offset_saved2 = offset_saved1;
-    }
-
-    let final_rep = [
-        if rep_offset1 != 0 {
-            rep_offset1
-        } else {
-            offset_saved1
-        } as u32,
-        if rep_offset2 != 0 {
-            rep_offset2
-        } else {
-            offset_saved2
-        } as u32,
-    ];
-
+    let rep = if SCAN_CODES_DECODER_REPEATS {
+        [dec_rep1 as u32, dec_rep2 as u32]
+    } else {
+        // Upstream's `_cleanup`: a repeat dropped from the search comes back,
+        // and `offsetSaved2 = (offsetSaved1 && rep_offset1) ? offsetSaved1 :
+        // offsetSaved2`.
+        if offset_saved1 != 0 && rep_offset1 != 0 {
+            offset_saved2 = offset_saved1;
+        }
+        [
+            if rep_offset1 != 0 {
+                rep_offset1
+            } else {
+                offset_saved1
+            } as u32,
+            if rep_offset2 != 0 {
+                rep_offset2
+            } else {
+                offset_saved2
+            } as u32,
+        ]
+    };
     FastBlockResult {
-        rep: final_rep,
+        rep,
         tail_literals_len: iend_addr - anchor,
     }
 }
@@ -1453,7 +1726,7 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
     dict_end: u32,
     rep: [u32; 2],
     step_size: usize,
-    mut handle_sequence: impl FnMut(Sequence),
+    sink: &mut impl FastSink,
 ) -> FastBlockResult {
     assert!(
         block_start <= data.len(),
@@ -1509,6 +1782,10 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
 
     let mut offset_1: u32 = rep[0];
     let mut offset_2: u32 = rep[1];
+    // The decoder's repeats, as in `fast_scan`: the search rotates the two
+    // above on every hashed match, the sequences are coded against these.
+    let mut dec_rep1 = rep[0] as usize;
+    let mut dec_rep2 = rep[1] as usize;
 
     // Slot width for the dict table: `dict_lookup` hashes `ptr` to
     // `dict_hash_log + DICT_TAG_BITS` bits — the high `dict_hash_log` select the
@@ -1532,12 +1809,14 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
     let (main_tbl, main_hlog, main_bias) = main_table.hot_state_biased();
     let dict_slots = dict_table.dict_slots();
 
-    // Inner-loop result: literals end (where the match copy begins), the raw
-    // match offset, the match length, and the upstream zstd `curr` (probe position,
-    // for the post-match `curr + 2` fill). `None` → drain to cleanup.
+    // Inner-loop result: literals end (where the match copy begins), the
+    // match's offset and whether it was hashed (not the repcode), the match
+    // length, and the upstream zstd `curr` (probe position, for the post-match
+    // `curr + 2` fill). `None` → drain to cleanup.
     struct DictMatch {
         lit_end: usize,
         offset: usize,
+        hashed: bool,
         m_len: usize,
         curr: usize,
     }
@@ -1580,6 +1859,7 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
                     break Some(DictMatch {
                         lit_end: ip0 + 1,
                         offset: offset_1 as usize,
+                        hashed: false,
                         m_len,
                         curr,
                     });
@@ -1620,12 +1900,10 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
                 }
                 // Any four-byte dictionary match is taken, as upstream takes it
                 // (zstd_fast.c:585-595).
-                let offset = match_ip - match_pos;
-                offset_2 = offset_1;
-                offset_1 = offset as u32;
                 break Some(DictMatch {
                     lit_end: match_ip,
-                    offset,
+                    offset: match_ip - match_pos,
+                    hashed: true,
                     m_len,
                     curr,
                 });
@@ -1658,12 +1936,10 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
                     match_pos -= 1;
                     m_len += 1;
                 }
-                let offset = match_ip - match_pos;
-                offset_2 = offset_1;
-                offset_1 = offset as u32;
                 break Some(DictMatch {
                     lit_end: match_ip,
-                    offset,
+                    offset: match_ip - match_pos,
+                    hashed: true,
                     m_len,
                     curr,
                 });
@@ -1690,13 +1966,23 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
             break 'outer;
         };
 
-        // The backward extension stops at `anchor`.
+        // The backward extension stops at `anchor`; a repcode hit starts a byte
+        // past the probe. The search rotates its repeats on a hashed match, as
+        // upstream does; the sequence is coded against the decoder's.
         debug_assert!(m.lit_end >= anchor);
-        handle_sequence(Sequence::Triple {
-            literal_len: m.lit_end - anchor,
-            offset: m.offset,
-            match_len: m.m_len,
-        });
+        debug_assert!(m.hashed || m.lit_end > anchor);
+        let off_base = scan_off_base(
+            &mut dec_rep1,
+            &mut dec_rep2,
+            m.offset,
+            m.lit_end - anchor,
+            m.hashed,
+        );
+        if m.hashed {
+            offset_2 = offset_1;
+            offset_1 = m.offset as u32;
+        }
+        sink.triple(m.lit_end - anchor, off_base, m.m_len);
         ip0 = m.lit_end + m.m_len;
         anchor = ip0;
 
@@ -1728,11 +2014,8 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
                 unsafe { *main_tbl.get_unchecked_mut(h as usize) = ip0 as u32 + main_bias };
                 // The emit before this loop set `anchor = ip0`.
                 debug_assert_eq!(anchor, ip0);
-                handle_sequence(Sequence::Triple {
-                    literal_len: 0,
-                    offset: r_off,
-                    match_len: r_len,
-                });
+                let off_base = scan_off_base(&mut dec_rep1, &mut dec_rep2, r_off, 0, false);
+                sink.triple(0, off_base, r_len);
                 ip0 += r_len;
                 anchor = ip0;
             }
@@ -1742,7 +2025,11 @@ pub(crate) fn compress_block_fast_dict<const MLS: u32, const USE_CMOV: bool>(
     }
 
     FastBlockResult {
-        rep: [offset_1, offset_2],
+        rep: if SCAN_CODES_DECODER_REPEATS {
+            [dec_rep1 as u32, dec_rep2 as u32]
+        } else {
+            [offset_1, offset_2]
+        },
         tail_literals_len: data.len() - anchor,
     }
 }
@@ -1852,7 +2139,7 @@ fn compress_block_fast_dict_borrowed_impl<
     bounds: PrefixBounds,
     rep: [u32; 2],
     step_size: usize,
-    mut handle_sequence: impl FnMut(Sequence),
+    sink: &mut impl FastSink,
     cpl: C,
 ) -> FastBlockResult {
     assert!(
@@ -1924,6 +2211,10 @@ fn compress_block_fast_dict_borrowed_impl<
     } else {
         offset_1 as usize + rep_floor
     };
+    // The decoder's repeats, as in `fast_scan`: the search rotates `offset_1`
+    // and `offset_2` on every hashed match, the sequences are coded on these.
+    let mut dec_rep1 = rep[0] as usize;
+    let mut dec_rep2 = rep[1] as usize;
 
     // Same tagged-lookup width guard as the owned kernel: `dict_lookup` hashes to
     // `dict_hash_log + DICT_TAG_BITS` bits, well-defined only while that fits 32
@@ -1964,12 +2255,14 @@ fn compress_block_fast_dict_borrowed_impl<
     );
     let dict_slots = dict_table.dict_slots();
 
-    // Inner-loop result: literals end (input offset), raw match offset, match
-    // length, and the upstream zstd `curr` probe offset for the post-match `curr + 2`
-    // fill. `None` → drain to cleanup.
+    // Inner-loop result: literals end (input offset), the match's offset and
+    // whether it was hashed (not the repcode), match length, and the upstream
+    // zstd `curr` probe offset for the post-match `curr + 2` fill. `None` →
+    // drain to cleanup.
     struct DictMatch {
         lit_end: usize,
         offset: usize,
+        hashed: bool,
         m_len: usize,
         curr: usize,
     }
@@ -2034,6 +2327,7 @@ fn compress_block_fast_dict_borrowed_impl<
                     break Some(DictMatch {
                         lit_end: rep_off,
                         offset: offset_1 as usize,
+                        hashed: false,
                         m_len,
                         curr: ip0,
                     });
@@ -2060,6 +2354,7 @@ fn compress_block_fast_dict_borrowed_impl<
                     break Some(DictMatch {
                         lit_end: ip0 + 1,
                         offset: offset_1 as usize,
+                        hashed: false,
                         m_len,
                         curr: ip0,
                     });
@@ -2143,13 +2438,10 @@ fn compress_block_fast_dict_borrowed_impl<
                         }
                         // Any four-byte dictionary match is taken, as upstream
                         // takes it (zstd_fast.c:585-595).
-                        let offset = (dict_end + match_ip) - match_pos;
-                        offset_2 = offset_1;
-                        offset_1 = offset as u32;
-                        rep1_from = offset + rep_floor;
                         break Some(DictMatch {
                             lit_end: match_ip,
-                            offset,
+                            offset: (dict_end + match_ip) - match_pos,
+                            hashed: true,
                             m_len,
                             curr: ip0,
                         });
@@ -2216,13 +2508,10 @@ fn compress_block_fast_dict_borrowed_impl<
                     match_pos -= 1;
                     m_len += 1;
                 }
-                let offset = match_ip - match_pos;
-                offset_2 = offset_1;
-                offset_1 = offset as u32;
-                rep1_from = offset + rep_floor;
                 break Some(DictMatch {
                     lit_end: match_ip,
-                    offset,
+                    offset: match_ip - match_pos,
+                    hashed: true,
                     m_len,
                     curr: ip0,
                 });
@@ -2253,13 +2542,24 @@ fn compress_block_fast_dict_borrowed_impl<
             break 'outer;
         };
 
-        // The backward extension stops at `anchor`.
+        // The backward extension stops at `anchor`; a repcode hit starts a byte
+        // past the probe. The search rotates its repeats on a hashed match, as
+        // upstream does; the sequence is coded against the decoder's.
         debug_assert!(m.lit_end >= anchor);
-        handle_sequence(Sequence::Triple {
-            literal_len: m.lit_end - anchor,
-            offset: m.offset,
-            match_len: m.m_len,
-        });
+        debug_assert!(m.hashed || m.lit_end > anchor);
+        let off_base = scan_off_base(
+            &mut dec_rep1,
+            &mut dec_rep2,
+            m.offset,
+            m.lit_end - anchor,
+            m.hashed,
+        );
+        if m.hashed {
+            offset_2 = offset_1;
+            offset_1 = m.offset as u32;
+            rep1_from = m.offset + rep_floor;
+        }
+        sink.triple(m.lit_end - anchor, off_base, m.m_len);
         ip0 = m.lit_end + m.m_len;
         anchor = ip0;
 
@@ -2311,11 +2611,8 @@ fn compress_block_fast_dict_borrowed_impl<
                 unsafe { *main_tbl.get_unchecked_mut(h as usize) = ip0 as u32 + input_index };
                 // The emit before this loop set `anchor = ip0`.
                 debug_assert_eq!(anchor, ip0);
-                handle_sequence(Sequence::Triple {
-                    literal_len: 0,
-                    offset: r_off,
-                    match_len: r_len,
-                });
+                let off_base = scan_off_base(&mut dec_rep1, &mut dec_rep2, r_off, 0, false);
+                sink.triple(0, off_base, r_len);
                 ip0 += r_len;
                 anchor = ip0;
             }
@@ -2325,7 +2622,11 @@ fn compress_block_fast_dict_borrowed_impl<
     }
 
     FastBlockResult {
-        rep: [offset_1, offset_2],
+        rep: if SCAN_CODES_DECODER_REPEATS {
+            [dec_rep1 as u32, dec_rep2 as u32]
+        } else {
+            [offset_1, offset_2]
+        },
         tail_literals_len: block_end - anchor,
     }
 }
@@ -2351,7 +2652,7 @@ macro_rules! fast_dict_borrowed_wrapper {
             bounds: PrefixBounds,
             rep: [u32; 2],
             step_size: usize,
-            handle_sequence: impl FnMut(Sequence),
+            sink: &mut impl FastSink,
         ) -> FastBlockResult {
             compress_block_fast_dict_borrowed_impl::<MLS, USE_CMOV, _>(
                 inp,
@@ -2363,7 +2664,7 @@ macro_rules! fast_dict_borrowed_wrapper {
                 bounds,
                 rep,
                 step_size,
-                handle_sequence,
+                sink,
                 // SAFETY: only invoked from within this `#[target_feature]`
                 // umbrella, so the tier's CPU features are guaranteed present.
                 |l, r, m| unsafe { $cpl(l, r, m) },
@@ -2422,6 +2723,7 @@ pub(crate) fn compress_block_fast_dict_borrowed<
     K: crate::encoding::fastpath::EncodeTier,
     const MLS: u32,
     const USE_CMOV: bool,
+    S: FastSink,
 >(
     inp: &[u8],
     dict: &[u8],
@@ -2432,7 +2734,7 @@ pub(crate) fn compress_block_fast_dict_borrowed<
     bounds: PrefixBounds,
     rep: [u32; 2],
     step_size: usize,
-    handle_sequence: impl FnMut(Sequence),
+    sink: &mut S,
 ) -> FastBlockResult {
     // Used by the per-tier match arms below; on a target with no SIMD tier
     // (e.g. wasm32 without simd128) only the scalar fallback compiles and the
@@ -2445,7 +2747,7 @@ pub(crate) fn compress_block_fast_dict_borrowed<
                   dict: &[u8],
                   main_table: &mut FastHashTable,
                   dict_table: &FastHashTable,
-                  handle_sequence: &mut dyn FnMut(Sequence)|
+                  sink: &mut S|
      -> FastBlockResult {
         compress_block_fast_dict_borrowed_impl::<MLS, USE_CMOV, _>(
             inp,
@@ -2457,7 +2759,7 @@ pub(crate) fn compress_block_fast_dict_borrowed<
             bounds,
             rep,
             step_size,
-            handle_sequence,
+            sink,
             // SAFETY: `count_forward` is a safe word-at-a-time count; the
             // pointer/length contract is identical to the SIMD tiers.
             |l, r, m| unsafe { count_forward(l, r, l.add(m)) },
@@ -2478,7 +2780,7 @@ pub(crate) fn compress_block_fast_dict_borrowed<
                     bounds,
                     rep,
                     step_size,
-                    handle_sequence,
+                    sink,
                 )
             },
             #[cfg(feature = "kernel-sse")]
@@ -2493,13 +2795,10 @@ pub(crate) fn compress_block_fast_dict_borrowed<
                     bounds,
                     rep,
                     step_size,
-                    handle_sequence,
+                    sink,
                 )
             },
-            FastpathKernel::Scalar => {
-                let mut hs = handle_sequence;
-                scalar(inp, dict, main_table, dict_table, &mut hs)
-            },
+            FastpathKernel::Scalar => scalar(inp, dict, main_table, dict_table, sink),
         })
     }
     #[cfg(all(
@@ -2520,13 +2819,10 @@ pub(crate) fn compress_block_fast_dict_borrowed<
                     bounds,
                     rep,
                     step_size,
-                    handle_sequence,
+                    sink,
                 )
             },
-            FastpathKernel::Scalar => {
-                let mut hs = handle_sequence;
-                scalar(inp, dict, main_table, dict_table, &mut hs)
-            },
+            FastpathKernel::Scalar => scalar(inp, dict, main_table, dict_table, sink),
         })
     }
     #[cfg(all(
@@ -2547,13 +2843,10 @@ pub(crate) fn compress_block_fast_dict_borrowed<
                     bounds,
                     rep,
                     step_size,
-                    handle_sequence,
+                    sink,
                 )
             },
-            FastpathKernel::Scalar => {
-                let mut hs = handle_sequence;
-                scalar(inp, dict, main_table, dict_table, &mut hs)
-            },
+            FastpathKernel::Scalar => scalar(inp, dict, main_table, dict_table, sink),
         })
     }
     #[cfg(not(any(
@@ -2571,8 +2864,7 @@ pub(crate) fn compress_block_fast_dict_borrowed<
         )
     )))]
     {
-        let mut hs = handle_sequence;
-        scalar(inp, dict, main_table, dict_table, &mut hs)
+        scalar(inp, dict, main_table, dict_table, sink)
     }
 }
 

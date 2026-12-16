@@ -1,4 +1,5 @@
 use super::*;
+use crate::encoding::Sequence;
 use crate::encoding::workspace::{Workspace, no_trailing};
 use alloc::vec::Vec;
 
@@ -46,7 +47,6 @@ fn new_uses_level_1_defaults() {
     assert_eq!(m.hash_table.hash_log(), FAST_LEVEL_1_HASH_LOG);
     assert_eq!(m.hash_table.mls(), FAST_LEVEL_1_MLS);
     assert_eq!(m.rep, FAST_INITIAL_REP);
-    assert_eq!(m.offset_hist, FAST_INITIAL_OFFSET_HIST);
     assert_eq!(m.max_window_size, 1usize << FAST_LEVEL_1_WINDOW_LOG);
     // M8: history starts empty (HISTORY_DRAIN_BASE = 0).
     // First input byte will live at position 0; sentinel-0
@@ -166,7 +166,7 @@ fn a_borrowed_window_past_the_tagged_range_runs_untagged() {
 }
 
 /// The borrowed one-shot scan must emit the EXACT same sequence
-/// stream (and end with the same rep / offset_hist state) as the
+/// stream (and end with the same rep state) as the
 /// owned block-by-block path. This is the load-bearing correctness
 /// check for the borrowed window: the one-shot frame path relies on
 /// it producing identical output without the per-block history copy.
@@ -187,9 +187,9 @@ fn borrowed_window_matches_owned_sequence_stream() {
     let mut owned = FastKernelMatcher::with_params(15, 12, 5, 2);
     let mut owned_seqs: Vec<Sequence> = Vec::new();
     owned.commit_input(&whole[..split]);
-    owned.start_matching(|seq| owned_seqs.push(seq));
+    owned.start_matching(&mut |seq| owned_seqs.push(seq));
     owned.commit_input(&whole[split..]);
-    owned.start_matching(|seq| owned_seqs.push(seq));
+    owned.start_matching(&mut |seq| owned_seqs.push(seq));
 
     // Borrowed path: same bytes, scanned in place by block range.
     let mut borrowed = FastKernelMatcher::with_params(15, 12, 5, 2);
@@ -197,8 +197,8 @@ fn borrowed_window_matches_owned_sequence_stream() {
     // SAFETY: `whole` outlives both scans below; `borrowed` is dropped
     // at end of scope before `whole`, so the window never dangles.
     unsafe { borrowed.set_borrowed_window(&whole) };
-    borrowed.start_matching_borrowed(0, split, |seq| borrowed_seqs.push(seq));
-    borrowed.start_matching_borrowed(split, whole.len(), |seq| borrowed_seqs.push(seq));
+    borrowed.start_matching_borrowed(0, split, &mut |seq| borrowed_seqs.push(seq));
+    borrowed.start_matching_borrowed(split, whole.len(), &mut |seq| borrowed_seqs.push(seq));
 
     assert_eq!(
         owned_seqs, borrowed_seqs,
@@ -207,10 +207,6 @@ fn borrowed_window_matches_owned_sequence_stream() {
     assert_eq!(
         owned.rep, borrowed.rep,
         "rep state must match after both scans"
-    );
-    assert_eq!(
-        owned.offset_hist, borrowed.offset_hist,
-        "offset_hist must match after both scans",
     );
     // The borrowed path must have produced at least one match (else
     // the test would trivially pass on an all-literals stream).
@@ -262,7 +258,6 @@ fn reset_clears_history_and_state() {
     m.history.extend_from_slice(&[1, 2, 3, 4]);
     m.prefix_start_index = 7;
     m.rep = [42, 99];
-    m.offset_hist = [10, 20, 30];
     m.commit_input([5, 6, 7]);
     m.fill_uncommitted(2, |history| {
         history.extend_from_slice(&[8, 9]);
@@ -276,7 +271,6 @@ fn reset_clears_history_and_state() {
     assert_eq!(m.history.len(), HISTORY_DRAIN_BASE);
     assert_eq!(m.prefix_start_index, INITIAL_PREFIX_START_INDEX);
     assert_eq!(m.rep, FAST_INITIAL_REP);
-    assert_eq!(m.offset_hist, FAST_INITIAL_OFFSET_HIST);
     assert!(m.staged_block.is_none());
     assert_eq!(m.uncommitted_len, 0);
     // Hash-table identity preserved (same shape) — `clear()` path,
@@ -403,7 +397,7 @@ fn accept_then_start_matching_emits_match_for_repeated_run() {
     let mut emitted_match_lens: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
     let mut emitted_literal_byte_count: usize = 0;
     let mut tail_byte_count: usize = 0;
-    m.start_matching(|seq| match seq {
+    m.start_matching(&mut |seq| match seq {
         Sequence::Triple {
             literal_len,
             offset: _,
@@ -442,12 +436,11 @@ fn accept_then_start_matching_emits_match_for_repeated_run() {
 
 /// Skip path: `skip_matching` must move the pending buffer into
 /// history WITHOUT emitting any sequences and WITHOUT touching
-/// the rep / offset_hist state.
+/// the rep state.
 #[test]
 fn skip_matching_extends_history_without_emissions() {
     let mut m = FastKernelMatcher::with_params(12, 8, 4, 2);
     let pre_rep = m.rep;
-    let pre_offset_hist = m.offset_hist;
 
     let payload: alloc::vec::Vec<u8> = (0..40u8).collect();
     m.commit_input(payload.clone());
@@ -462,10 +455,6 @@ fn skip_matching_extends_history_without_emissions() {
         "skip_matching must leave the committed block in history",
     );
     assert_eq!(m.rep, pre_rep, "skip must not touch rep state");
-    assert_eq!(
-        m.offset_hist, pre_offset_hist,
-        "skip must not touch offset_hist",
-    );
     assert!(m.staged_block.is_none());
 }
 
@@ -503,13 +492,13 @@ fn cross_block_match_finds_first_block_payload() {
 
     // Block 1 — drain emissions, ignore.
     m.commit_input(block1.clone());
-    m.start_matching(|_seq| {});
+    m.start_matching(&mut |_seq| {});
 
     // Block 2 — capture emissions.
     m.commit_input(block2.clone());
     let mut max_match: usize = 0;
     let mut saw_cross_block = false;
-    m.start_matching(|seq| {
+    m.start_matching(&mut |seq| {
         if let Sequence::Triple {
             offset, match_len, ..
         } = seq
@@ -574,7 +563,7 @@ fn skip_matching_with_false_hint_populates_hashes_for_dict_priming() {
     m.commit_input(block2.clone());
 
     let mut saw_cross_block = false;
-    m.start_matching(|seq| {
+    m.start_matching(&mut |seq| {
         if let Sequence::Triple { offset, .. } = seq
             && offset >= block2.len()
         {
@@ -610,7 +599,7 @@ fn skip_matching_with_none_hint_skips_hash_population() {
     m.commit_input(block2.clone());
 
     let mut saw_cross_block = false;
-    m.start_matching(|seq| {
+    m.start_matching(&mut |seq| {
         if let Sequence::Triple { offset, .. } = seq
             && offset >= block2.len()
         {
@@ -887,7 +876,7 @@ fn branch_probe_finds_repeats_at_every_hash_width() {
         let mut m = FastKernelMatcher::with_params(20, 14, mls, 2);
         m.commit_input(block.clone());
         let mut longest = 0;
-        m.start_matching(|seq| {
+        m.start_matching(&mut |seq| {
             if let Sequence::Triple { match_len, .. } = seq {
                 longest = longest.max(match_len);
             }
@@ -1105,17 +1094,13 @@ fn main_table_prime_indexes_positions_across_slice_seam() {
     );
 }
 
-/// After a single block emits matches, the matcher's `rep[0]`
-/// (kernel's `rep_offset1` post-block) must reflect the last emitted
-/// explicit offset — that is the state the next block's kernel probes
-/// against. The matcher's `offset_hist` is NOT updated by matching:
-/// the Fast backend drives repcode probes off `rep`, and the wire
-/// offset coding is done downstream against the encode pipeline's own
-/// offset history, so per-match `encode_offset_with_history` on the
-/// matcher would be redundant work. `offset_hist` therefore stays at
-/// whatever `reset` / `prime_offset_history` set it to.
+/// After a single block emits an explicit match, the matcher's `rep[0]`
+/// (kernel's `rep_offset1` post-block) must be its offset, the state the
+/// next block's kernel probes against, and the match must be reported as
+/// that offset plus 3, its wire offset (RFC 8878 3.1.1.5). A reported
+/// offset coded as anything else would decode to other bytes.
 #[test]
-fn rep_tracks_last_explicit_offset_and_offset_hist_is_not_matched() {
+fn rep_tracks_last_explicit_offset_reported_as_offset_plus_three() {
     // Engineer a single block that produces a deterministic
     // explicit match. 96 bytes: 48-byte distinct-window
     // preamble + 48-byte verbatim copy of bytes [0..48].
@@ -1129,7 +1114,7 @@ fn rep_tracks_last_explicit_offset_and_offset_hist_is_not_matched() {
     m.commit_input(data.clone());
 
     let mut emitted_offsets: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
-    m.start_matching(|seq| {
+    m.start_matching(&mut |seq| {
         if let Sequence::Triple {
             offset, match_len, ..
         } = seq
@@ -1143,20 +1128,18 @@ fn rep_tracks_last_explicit_offset_and_offset_hist_is_not_matched() {
         !emitted_offsets.is_empty(),
         "test setup must produce at least one explicit match",
     );
-    let last_explicit = emitted_offsets[emitted_offsets.len() - 1];
+    // The copy sits 48 bytes back; its explicit match is the block's last.
+    let last_reported = emitted_offsets[emitted_offsets.len() - 1];
+    assert_eq!(
+        last_reported,
+        48 + 3,
+        "an explicit match is reported as its offset plus 3",
+    );
     // rep[0] is the functional state: the kernel updates it from its
     // own result each block and the NEXT block probes against it.
     assert_eq!(
-        m.rep[0] as usize, last_explicit,
-        "kernel's rep[0] must reflect the last emitted explicit offset",
-    );
-    // offset_hist is NOT touched by matching on the Fast backend — it
-    // stays at the construction default (FAST_INITIAL_OFFSET_HIST).
-    assert_eq!(
-        m.offset_hist, FAST_INITIAL_OFFSET_HIST,
-        "Fast matching must not mutate offset_hist (it is seeded only \
-             by reset / prime_offset_history; the wire offset coding runs \
-             downstream against the encode pipeline's own history)",
+        m.rep[0], 48,
+        "kernel's rep[0] must reflect the last explicit offset",
     );
 }
 
@@ -1319,37 +1302,44 @@ fn trim_to_window_keeps_last_committed_space_consistent() {
     );
 }
 
-/// Regression for #216 Copilot review #15: after
-/// `prime_offset_history` the kernel's `rep[0..2]` must mirror
-/// the wire-encoder's `offset_hist[0..2]` — without this the
-/// kernel makes repcode decisions against stale FAST_INITIAL_REP
-/// while the wire encoder uses the primed history → wrong
-/// repcode wire encoding (correctness bug, not perf).
+/// The scan codes a repcode hit against the repeat offsets set before it
+/// (`set_repeat_offsets`), as the block encoder sets them from the decoder's
+/// history before each block: a hit on the set `rep[0]` after literals is
+/// reported as repeat 1. Scanned from the pair it had instead, the same block
+/// finds the match by hash and reports it as the offset plus 3.
 #[test]
-fn prime_offset_history_keeps_rep_and_offset_hist_in_lockstep() {
-    let mut m = FastKernelMatcher::with_params(12, 8, 4, 2);
-    // Pre-prime: matcher carries the upstream zstd's initial state.
-    assert_eq!(m.rep, FAST_INITIAL_REP);
-    assert_eq!(m.offset_hist, FAST_INITIAL_OFFSET_HIST);
-
-    // Prime with non-default history (upstream zstd's dictionary load
-    // restores explicit rep1/rep2/rep3 values).
-    let primed = [9u32, 4, 8];
-    m.prime_offset_history(primed);
-
-    // BOTH must reflect the primed values; rep[0..2] = the first
-    // two entries of offset_hist.
-    assert_eq!(
-        m.offset_hist, primed,
-        "offset_hist must be updated by prime_offset_history",
-    );
-    assert_eq!(
-        m.rep,
-        [primed[0], primed[1]],
-        "rep[0..2] must mirror offset_hist[0..2] post-prime \
-             (kernel's repcode decisions must match the wire \
-             encoder's seeded history)",
-    );
+fn scan_codes_a_repcode_hit_against_the_repeat_offsets_set_before_it() {
+    let period: Vec<u8> = (0..16u8)
+        .map(|i| i.wrapping_mul(29).wrapping_add(7))
+        .collect();
+    let data: Vec<u8> = period.iter().copied().cycle().take(96).collect();
+    let first_triple = |set: Option<[u32; 2]>| {
+        let mut m = FastKernelMatcher::with_params(12, 8, 4, 2);
+        m.commit_input(&data[..32]);
+        m.skip_matching_with_hint(Some(false));
+        if let Some(rep) = set {
+            m.set_repeat_offsets(rep);
+        }
+        m.commit_input(&data[32..]);
+        let mut first = None;
+        m.start_matching(&mut |seq| {
+            if let Sequence::Triple {
+                literal_len,
+                offset,
+                ..
+            } = seq
+            {
+                first.get_or_insert((literal_len, offset));
+            }
+        });
+        (first.expect("the period repeats"), m.repeat_offsets())
+    };
+    let ((literal_len, offset), rep) = first_triple(Some([16, 4]));
+    assert!(literal_len > 0, "the hit follows literals");
+    assert_eq!(offset, 1, "a hit on rep[0] after literals is repeat 1");
+    assert_eq!(rep[0], 16);
+    let ((_, offset), _) = first_triple(None);
+    assert_eq!(offset, 16 + 3, "from [1, 4] the match is a hashed one");
 }
 
 /// Regression for #216 CodeRabbit #19: when a committed block
@@ -1386,7 +1376,7 @@ fn commit_evicts_more_aggressively_when_block_larger_than_window() {
     // Window + block MUST stay within 2× max_window_size (the documented
     // invariant). Pre-fix it jumped to 256 + 400 = 656 = 2.56× — bound
     // violated.
-    m.start_matching(|_| {});
+    m.start_matching(&mut |_| {});
     let real_total = m.committed_len();
     assert!(
         real_total <= m.max_window_size * 2,
@@ -1426,7 +1416,7 @@ fn start_matching_enforces_max_window_size_offset_bound() {
     // populates the hash table at positions 0..200.
     let block1: alloc::vec::Vec<u8> = (0..200u8).map(|i| 0x30 + (i % 64)).collect();
     m.commit_input(block1.clone());
-    m.start_matching(|_| {});
+    m.start_matching(&mut |_| {});
 
     // Block 2: 200 bytes that RE-USE block1's content from
     // position 0 onwards. Without the sliding floor, the
@@ -1437,7 +1427,7 @@ fn start_matching_enforces_max_window_size_offset_bound() {
 
     let mut max_emitted_offset = 0usize;
     let mut emitted_match_count = 0usize;
-    m.start_matching(|seq| {
+    m.start_matching(&mut |seq| {
         if let Sequence::Triple {
             offset, match_len, ..
         } = seq
@@ -1507,7 +1497,7 @@ fn start_matching_caps_offsets_at_window_log_not_inflated_max() {
     // with zero emittable matches.
     let dict: alloc::vec::Vec<u8> = (0..200u8).map(|i| 0x40 + (i % 4)).collect();
     m.commit_input(dict.clone());
-    m.start_matching(|_| {}); // populate hash table from dict
+    m.start_matching(&mut |_| {}); // populate hash table from dict
     m.max_window_size = m.max_window_size.saturating_add(200);
 
     // Add a block whose first 100 bytes match dict[0..100].
@@ -1520,7 +1510,7 @@ fn start_matching_caps_offsets_at_window_log_not_inflated_max() {
 
     let mut max_emitted_offset = 0usize;
     let mut emitted_match_count = 0usize;
-    m.start_matching(|seq| {
+    m.start_matching(&mut |seq| {
         if let Sequence::Triple {
             offset, match_len, ..
         } = seq
@@ -1587,7 +1577,7 @@ fn block_zero_prologue_preserves_default_rep_offset_one() {
 
     let mut first_literals_len: Option<usize> = None;
     let mut first_offset: Option<usize> = None;
-    m.start_matching(|seq| {
+    m.start_matching(&mut |seq| {
         if first_literals_len.is_some() {
             return;
         }
@@ -1657,4 +1647,34 @@ fn fast_tags_start_at_the_target_fill() {
     assert!(fast_slots_pay_for_tags(usize::MAX, usize::MAX, 2, 30));
     assert!(!fast_slots_pay_for_tags(1, 0, usize::MAX, 30));
     assert!(!fast_slots_pay_for_tags(0, 0, 2, 10));
+}
+
+/// The Fast band's offset coding follows the decoder's rules (RFC 8878
+/// 3.1.2.5): repeat 1 names `rep[0]` after literals and `rep[1]` after none,
+/// swapping the two, and any other offset is the offset plus 3, shifted in.
+/// Each step is checked against the pair it leaves, and decoding the codes
+/// back from the same start gives the plain offsets and the same pair.
+#[test]
+fn fast_offset_coding_follows_the_decoders_repeat_rules() {
+    // (offset, literal length, expected code, pair after)
+    let steps: [(usize, usize, usize, [u32; 2]); 6] = [
+        (1, 5, 1, [1, 4]),  // rep[0] after literals
+        (4, 0, 1, [4, 1]),  // rep[1] after none swaps
+        (4, 0, 7, [4, 4]),  // rep[0] after none is not a repeat 1
+        (9, 2, 12, [9, 4]), // a new offset shifts in
+        (4, 3, 7, [4, 9]),  // rep[1] after literals is not a repeat 1
+        (9, 0, 1, [9, 4]),  // rep[1] after none again
+    ];
+    let mut rep = [1u32, 4];
+    let mut codes = Vec::new();
+    for (offset, literal_len, code, after) in steps {
+        assert_eq!(fast_wire_offset(&mut rep, offset, literal_len), code);
+        assert_eq!(rep, after, "after coding offset {offset}");
+        codes.push((code, literal_len, offset));
+    }
+    let mut rep = [1u32, 4];
+    for (code, literal_len, offset) in codes {
+        assert_eq!(fast_plain_offset(&mut rep, code, literal_len), offset);
+    }
+    assert_eq!(rep, [9, 4]);
 }

@@ -278,6 +278,50 @@ fn a_copy_inside_one_block_of_noise_is_coded_as_a_match() {
     }
 }
 
+/// A block searched and then written as RLE leaves the decoder's repeat
+/// offsets where the block before it left them, and the Fast scan, which codes
+/// its offsets against them, starts the next block from those. The middle block
+/// here, one repeated byte, moves the scan's repeat offsets to a short one; the
+/// last block opens on a run of another byte, which a short repeat matches. Had
+/// the scan kept its own offsets across the RLE block, it would code that run as
+/// repeat 1, which the decoder reads 333 bytes back, from the first block.
+#[test]
+fn a_searched_rle_block_leaves_the_fast_scan_on_the_decoders_repeat_offsets() {
+    use crate::encoding::{CompressionParameters, compress_with_parameters};
+    let mut state = 0x2545_F491_u32;
+    let period: Vec<u8> = (0..333)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let block = 128 * 1024;
+    let mut input: Vec<u8> = period.iter().copied().cycle().take(block).collect();
+    input.extend(core::iter::repeat_n(0xAA, block));
+    input.extend(core::iter::repeat_n(0xBB, 300));
+    input.extend_from_within(..3000);
+
+    for level in [-3, 1, 2] {
+        // The raw skip off, so the uniform block is searched before it goes
+        // out as RLE, as upstream writes it.
+        let params = CompressionParameters::builder(CompressionLevel::Level(level))
+            .raw_skip(false)
+            .build()
+            .expect("a level with the raw skip off is a valid configuration");
+        let compressed = compress_with_parameters(&input, &params);
+        let mut decoded = Vec::with_capacity(input.len());
+        crate::decoding::FrameDecoder::new()
+            .decode_all_to_vec(&compressed, &mut decoded)
+            .unwrap();
+        assert!(
+            decoded == input,
+            "level {level}: the frame decodes to other bytes"
+        );
+    }
+}
+
 /// A one-shot frame at a negative level whose window cuts it into 16 KiB
 /// blocks searches them without asking the classifier, and the search codes the
 /// copy the first block makes of its own head.

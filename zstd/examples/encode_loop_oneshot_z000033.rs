@@ -23,8 +23,10 @@ use std::fs;
 use structured_zstd::encoding::{CompressionLevel, CompressionParameters, FrameCompressor};
 
 fn main() {
-    if env::args().nth(4).as_deref() == Some("ldm") {
-        return ldm_loop();
+    match env::args().nth(4).as_deref() {
+        Some("ldm") => return ldm_loop(),
+        Some("bench") => return bench_loop(),
+        _ => {}
     }
     let level: i32 = env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(3);
     let iters: usize = env::args()
@@ -47,6 +49,39 @@ fn main() {
 
     println!(
         "encoded {} bytes x {} iters at level {}; last-out-sum={}",
+        bytes.len(),
+        iters,
+        level,
+        sum
+    );
+}
+
+/// What a plain `compare_ffi` compress cell times with `RAW_SKIP=0`: a fresh
+/// compressor per frame, `CompressionLevel::Level`, raw skip off, content
+/// checksum on.
+fn bench_loop() {
+    let level: i32 = env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(1);
+    let iters: usize = env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(40);
+    let corpus_path = env::args().nth(3).expect("corpus path");
+    let bytes = fs::read(&corpus_path).expect("read corpus");
+    let params = CompressionParameters::builder(CompressionLevel::Level(level))
+        .raw_skip(false)
+        .build()
+        .expect("raw-skip parameters");
+    let mut out: Vec<u8> = Vec::new();
+    let mut sum = 0usize;
+    for _ in 0..iters {
+        let mut enc: FrameCompressor = FrameCompressor::new(CompressionLevel::Level(level));
+        enc.set_parameters(&params);
+        enc.set_content_checksum(true);
+        enc.compress_independent_frame_into(&bytes[..], &mut out);
+        sum += out.len();
+    }
+    println!(
+        "encoded {} bytes x {} iters at level {} as the benchmark; last-out-sum={}",
         bytes.len(),
         iters,
         level,

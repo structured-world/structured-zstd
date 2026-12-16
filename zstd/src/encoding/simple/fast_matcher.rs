@@ -39,21 +39,15 @@
 //! - The committed history is bounded by [`eviction_cap`] (two windows, at
 //!   most the `u32` position range) once a block is committed. See
 //!   [`FastKernelMatcher::commit_block`].
-//! - `rep[0..2]` is the functional repcode state: the kernel's
-//!   two-deep stack, overwritten from `FastBlockResult.rep` after every
-//!   `start_matching`, and what the NEXT block's kernel probes against.
-//!   `offset_hist[0..3]` is NOT mutated by matching — the Fast backend
-//!   drives repcodes off `rep`, and the wire-offset repcode coding is
-//!   done downstream by `encode_raw_sequences_into` against the encode
-//!   pipeline's OWN offset history, so a per-match
-//!   `encode_offset_with_history` on the matcher would be redundant.
-//!   `offset_hist` is therefore only seeded by `prime_offset_history`
-//!   (which also sets `rep`) and otherwise stays at its `reset` default.
-//!   Do NOT reintroduce per-match `offset_hist` rotation here: it is
-//!   pure overhead on this backend (it was removed because the coded
-//!   offset it produced was discarded).
+//! - `rep[0..2]` is the decoder's first two repeat offsets as of the
+//!   block being matched: the kernel probes against it, reports every
+//!   sequence's offset as a wire code against it (RFC 8878 3.1.1.5), and
+//!   leaves it as the decoder will hold it after the block. The block
+//!   encoder sets it from its own offset history before each block and
+//!   takes it back after ([`FastKernelMatcher::set_repeat_offsets`]), so a
+//!   block the encoder writes raw, which the decoder never sees, does not
+//!   leave it behind.
 
-use crate::encoding::Sequence;
 use crate::encoding::dict_attach::DictAttach;
 use crate::encoding::match_table::storage::{FAST_HISTORY_LIMIT, MAX_PRIMED_WINDOW_SIZE};
 use crate::encoding::workspace::HistoryBuf;
@@ -62,7 +56,7 @@ use super::fast_kernel::hash_table::{
     FastHashTable, TAG_BITS, TAGGED_POSITION_LIMIT, hash_ptr_raw,
 };
 use super::fast_kernel::kernel::compress_block_fast;
-use super::fast_kernel::kernel::{DICT_TAG_BITS, DICT_TAG_MASK};
+use super::fast_kernel::kernel::{DICT_TAG_BITS, DICT_TAG_MASK, FastSink};
 
 /// Upstream zstd `ZSTD_defaultCParameters[level=1][srcSize > 256 KiB][Fast]`
 /// constants. Kept for a driver's initial-state Fast matcher (which runs
@@ -85,11 +79,6 @@ pub(crate) const FAST_LEVEL_1_WINDOW_LOG: u8 = 19;
 /// frame. Used both as a struct-init constant and as a recovery point
 /// in `reset`.
 pub(crate) const FAST_INITIAL_REP: [u32; 2] = [1, 4];
-
-/// Initial offset-history seed for the encoder's repcode-coded
-/// offsets — matches upstream zstd's `repToConfirm[] = { 1, 4, 8 }` at frame
-/// start.
-pub(crate) const FAST_INITIAL_OFFSET_HIST: [u32; 3] = [1, 4, 8];
 
 /// Drain start offset used by eviction / drain paths. Set to 0:
 /// `history` holds real input bytes from position 0 onward,
@@ -216,9 +205,6 @@ pub(crate) enum TableCarry {
 ///   the hash table's all-zero empty-slot value from being read as a
 ///   valid match at position 0).
 /// - `rep` carries the two-deep repcode state across blocks.
-/// - `offset_hist` is the encoder-side 3-deep offset history used by
-///   the wire encoder's repcode coding (separate from `rep`, which is
-///   the matcher's own two-deep stack for the kernel).
 /// - `hash_table` is the upstream zstd's flat `u32` hash table, persistent
 ///   across blocks (cleared only on full `reset`).
 /// - `staged_block` marks the most recently committed block, already at the
@@ -235,25 +221,18 @@ pub(crate) struct FastKernelMatcher {
     /// Upstream zstd `prefixStartIndex` — earliest position any match may
     /// reference.
     prefix_start_index: u32,
-    /// Upstream zstd `rep_offset1, rep_offset2`. Threaded into the kernel as
-    /// the `rep` array and updated from the kernel's `FastBlockResult`
-    /// after every block.
+    /// Upstream zstd `rep_offset1, rep_offset2`: the decoder's first two
+    /// repeat offsets. Threaded into the kernel as the `rep` array and
+    /// updated from the kernel's `FastBlockResult` after every block.
     rep: [u32; 2],
-    /// Encoder-side 3-deep offset history for repcode wire coding.
-    /// `pub(crate)` so the driver's `prime_with_dictionary` can
-    /// inject a seeded history without going through a setter —
-    /// matches the legacy `MatchGenerator` field-visibility pattern
-    /// the driver was written against.
-    pub(crate) offset_hist: [u32; 3],
     /// Flat hash table indexed by upstream zstd `hash_ptr<MLS>`. Persistent
     /// across blocks; only `reset` (or a `(hash_log, mls)` parameter
     /// change) reallocates it.
     hash_table: FastHashTable,
     /// `1 << window_log`. Soft upper bound on `history.len()` — once
     /// the buffer grows past this point the prefix is dropped and
-    /// `prefix_start_index` advances. `pub(crate)` for the same
-    /// reason as `offset_hist`: the driver's `prime_with_dictionary`
-    /// path widens this to accommodate retained dictionary bytes,
+    /// `prefix_start_index` advances. `pub(crate)` because the
+    /// driver's `prime_with_dictionary` path widens this to accommodate retained dictionary bytes,
     /// matching the legacy MatchGenerator pattern.
     pub(crate) max_window_size: usize,
     /// Decoder-side window size (in `log` bits). Reported to the
@@ -269,6 +248,9 @@ pub(crate) struct FastKernelMatcher {
     /// `adjust_params_for_source_size` clamps `window_log` below
     /// the upstream zstd default of 19, flipping `use_cmov` on).
     use_cmov: bool,
+    /// The encoder's kernel tier has BMI2 ([`kernel_tier_has_bmi2`]), resolved
+    /// once at construction: the plain scan then runs its BMI2 build.
+    bmi2: bool,
     /// Initial step the kernel uses for the 4-cursor body's skip
     /// schedule. Upstream zstd `stepSize = targetLength + !(targetLength) +
     /// 1` (min 2). Negative-level frames set this to 2..8 to
@@ -366,11 +348,11 @@ impl Clone for FastKernelMatcher {
             uncommitted_len: self.uncommitted_len,
             prefix_start_index: self.prefix_start_index,
             rep: self.rep,
-            offset_hist: self.offset_hist,
             hash_table: self.hash_table.clone(),
             max_window_size: self.max_window_size,
             window_log: self.window_log,
             use_cmov: self.use_cmov,
+            bmi2: self.bmi2,
             step_size: self.step_size,
             staged_block: self.staged_block,
             last_block_start: self.last_block_start,
@@ -395,11 +377,11 @@ impl Clone for FastKernelMatcher {
         self.uncommitted_len = source.uncommitted_len;
         self.prefix_start_index = source.prefix_start_index;
         self.rep = source.rep;
-        self.offset_hist = source.offset_hist;
         self.hash_table.clone_from(&source.hash_table);
         self.max_window_size = source.max_window_size;
         self.window_log = source.window_log;
         self.use_cmov = source.use_cmov;
+        self.bmi2 = source.bmi2;
         self.step_size = source.step_size;
         self.staged_block = source.staged_block;
         self.last_block_start = source.last_block_start;
@@ -632,11 +614,11 @@ impl FastKernelMatcher {
             // prefix_start_index back to 1.
             prefix_start_index: INITIAL_PREFIX_START_INDEX,
             rep: FAST_INITIAL_REP,
-            offset_hist: FAST_INITIAL_OFFSET_HIST,
             hash_table,
             max_window_size: 1usize << window_log,
             window_log,
             use_cmov: window_log < 19,
+            bmi2: kernel_tier_has_bmi2(),
             step_size,
             staged_block: None,
             borrowed: None,
@@ -811,7 +793,6 @@ impl FastKernelMatcher {
         // dict's `[1, region)` stay reachable to the kernel and the decoder.
         self.prefix_start_index = INITIAL_PREFIX_START_INDEX;
         self.rep = FAST_INITIAL_REP;
-        self.offset_hist = FAST_INITIAL_OFFSET_HIST;
         self.window_log = window_log;
         self.use_cmov = window_log < 19;
         self.step_size = step_size;
@@ -1253,9 +1234,8 @@ impl FastKernelMatcher {
     }
 
     /// Process the pending block with the upstream zstd-shape kernel,
-    /// streaming `Sequence::Triple` emissions to `handle_sequence`
-    /// and emitting a terminal `Sequence::Literals` if any tail
-    /// remained after the last match.
+    /// storing its sequences in `sink` and then the block's trailing
+    /// literals, if any remained after the last match.
     ///
     /// The MLS const-generic is dispatched at runtime against the
     /// hash table's `mls` (4..=8). Each arm monomorphises a separate
@@ -1264,7 +1244,7 @@ impl FastKernelMatcher {
     /// `_ =>` arm is unreachable because `validate_params` in
     /// [`FastHashTable::new`] rejects mls outside 4..=8 at
     /// construction.
-    pub(crate) fn start_matching(&mut self, handle_sequence: impl FnMut(Sequence)) {
+    pub(crate) fn start_matching(&mut self, sink: &mut impl FastSink) {
         // Owned scan path. A borrowed one-shot window (set via
         // `set_borrowed_window`) is mutually exclusive with this path:
         // a committed block lives in `self.history` and `block_start`
@@ -1383,7 +1363,7 @@ impl FastKernelMatcher {
                 step_size,
                 mls,
                 use_cmov,
-                handle_sequence,
+                sink,
             )
         } else {
             // Owned scan reads `self.history` directly (the guard above
@@ -1409,7 +1389,8 @@ impl FastKernelMatcher {
                 rep_in,
                 step_size,
                 use_cmov,
-                handle_sequence,
+                self.bmi2,
+                sink,
             )
         };
         // Persist the kernel's rep state for the next block.
@@ -1438,7 +1419,7 @@ impl FastKernelMatcher {
         &mut self,
         block_start: usize,
         block_end: usize,
-        handle_sequence: impl FnMut(Sequence),
+        sink: &mut impl FastSink,
     ) {
         let (ptr, total_len) = self
             .borrowed
@@ -1453,7 +1434,7 @@ impl FastKernelMatcher {
             "borrowed block bounds out of range: start={block_start} end={block_end} total={total_len}",
         );
         if self.loaded_dict_end != 0 {
-            self.start_matching_borrowed_copied_dict(block_start, block_end, handle_sequence);
+            self.start_matching_borrowed_copied_dict(block_start, block_end, sink);
             return;
         }
         // Borrowed scans store positions up to `block_end`; record them for
@@ -1487,7 +1468,8 @@ impl FastKernelMatcher {
             rep_in,
             self.step_size,
             self.use_cmov,
-            handle_sequence,
+            self.bmi2,
+            sink,
         );
         self.rep = rep_out;
         // Record the scanned range so `last_committed_space` can return
@@ -1506,7 +1488,7 @@ impl FastKernelMatcher {
         &mut self,
         block_start: usize,
         block_end: usize,
-        handle_sequence: impl FnMut(Sequence),
+        sink: &mut impl FastSink,
     ) {
         let (ptr, _) = self
             .borrowed
@@ -1565,7 +1547,8 @@ impl FastKernelMatcher {
             self.rep,
             self.step_size,
             self.use_cmov,
-            handle_sequence,
+            self.bmi2,
+            sink,
         );
         self.last_borrowed_block = Some((block_start, block_end));
     }
@@ -1593,7 +1576,7 @@ impl FastKernelMatcher {
         &mut self,
         block_start: usize,
         block_end: usize,
-        mut handle_sequence: impl FnMut(Sequence),
+        sink: &mut impl FastSink,
     ) {
         use super::fast_kernel::kernel::{PrefixBounds, compress_block_fast_dict_borrowed};
         let (ptr, total_len) = self
@@ -1677,7 +1660,7 @@ impl FastKernelMatcher {
 
         macro_rules! run {
             ($mls:literal, $cmov:literal) => {
-                compress_block_fast_dict_borrowed::<K, $mls, $cmov>(
+                compress_block_fast_dict_borrowed::<K, $mls, $cmov, _>(
                     inp,
                     dict,
                     block_start,
@@ -1687,7 +1670,7 @@ impl FastKernelMatcher {
                     bounds,
                     rep_in,
                     step_size,
-                    &mut handle_sequence,
+                    sink,
                 )
             };
         }
@@ -1709,9 +1692,7 @@ impl FastKernelMatcher {
         self.rep = result.rep;
 
         if result.tail_literals_len > 0 {
-            handle_sequence(Sequence::Literals {
-                len: result.tail_literals_len,
-            });
+            sink.literals(result.tail_literals_len);
         }
     }
 
@@ -1766,7 +1747,7 @@ impl FastKernelMatcher {
         let block_start = self.take_staged_block();
         // Rep state survives unchanged: skip should look idempotent
         // to the next block's matcher (no fake match implies no rep
-        // promotion). offset_hist likewise unchanged.
+        // promotion).
 
         // Dictionary-priming path: explicit `Some(false)` means the
         // upstream knows the block is compressible material that the
@@ -1854,18 +1835,12 @@ impl FastKernelMatcher {
         self.borrowed.map(|_| self.history_bytes())
     }
 
-    /// Carry a long-distance match the driver emitted into the repeat
-    /// offsets: the kernel's pair shifts it in as the newest (upstream
-    /// `ZSTD_ldm_blockCompress`), the encoder-side history takes it as the
-    /// encoder will code it.
+    /// Carry a long-distance match the driver takes after `literal_len`
+    /// literals into the repeat offsets and return the wire offset it reports
+    /// for it, coded as the scan codes a hashed match ([`fast_wire_offset`]).
     #[cfg(feature = "ldm")]
-    pub(crate) fn note_long_match(&mut self, offset: usize, literal_len: usize) {
-        self.rep = [offset as u32, self.rep[0]];
-        let _ = crate::encoding::blocks::encode_offset_with_history(
-            offset as u32,
-            literal_len as u32,
-            &mut self.offset_hist,
-        );
+    pub(crate) fn note_long_match(&mut self, offset: usize, literal_len: usize) -> usize {
+        fast_wire_offset(&mut self.rep, offset, literal_len)
     }
 
     /// Commit one slice of a COPY-mode dictionary: append it to history, index
@@ -2084,22 +2059,17 @@ impl FastKernelMatcher {
         }
     }
 
-    /// Seed both the wire encoder's offset history AND the kernel's
-    /// repcode state from a primed dictionary load. Upstream zstd's
-    /// `ZSTD_dictAndWindowLoad` restores `rep[0..2]` to the
-    /// dictionary's stored `repToConfirm[0..2]`; the wire encoder
-    /// uses the same triple as its 3-deep offset history. Setting
-    /// only one side leaves the kernel making repcode decisions
-    /// against stale FAST_INITIAL_REP while the wire encoder uses
-    /// the primed values — divergent wire encoding.
-    ///
-    /// This setter writes both fields atomically. `rep[0..2]`
-    /// mirrors `offset_hist[0..2]`; `offset_hist[2]` (the
-    /// rep3 slot) lives only on the wire encoder side since the
-    /// kernel's `rep` is two-deep.
-    pub(crate) fn prime_offset_history(&mut self, offset_hist: [u32; 3]) {
-        self.offset_hist = offset_hist;
-        self.rep = [offset_hist[0], offset_hist[1]];
+    /// Set the decoder's first two repeat offsets the next scan starts from,
+    /// which its wire offsets are coded against: a dictionary's stored ones
+    /// (upstream `ZSTD_dictAndWindowLoad`), or the block encoder's history at
+    /// a block's start.
+    pub(crate) fn set_repeat_offsets(&mut self, rep: [u32; 2]) {
+        self.rep = rep;
+    }
+
+    /// The decoder's first two repeat offsets after the last scan.
+    pub(crate) fn repeat_offsets(&self) -> [u32; 2] {
+        self.rep
     }
 
     /// Drop history bytes past `max_window_size` before the staged block via
@@ -2728,23 +2698,39 @@ impl FastKernelMatcher {
     }
 }
 
-/// Run the Fast kernel over `history[..]` for the block starting at
-/// `block_start`, streaming emissions straight to `handle_sequence` and
-/// emitting any terminal tail literals. Returns the kernel's two-deep
-/// `rep` state for the caller to persist.
-///
-/// The Fast backend does NOT mutate the matcher's `offset_hist`: repcode
-/// probes run off `rep`, and the wire-offset repcode coding is done
-/// downstream by `encode_raw_sequences_into` against the encode
-/// pipeline's own offset history. So emissions are forwarded verbatim,
-/// with no per-match offset-history rotation here.
-///
-/// A free function (not a method) so the owned and borrowed
-/// `start_matching` paths share one copy of the `(mls, use_cmov)`
-/// dispatch: passing the disjoint `&mut` borrow of `hash_table` as an
-/// explicit parameter sidesteps the `&self`-vs-`&mut self.hash_table`
-/// conflict a `&self` accessor would create, the same reason the window
-/// slice is selected by the caller and handed in.
+/// The wire offset (RFC 8878 3.1.1.5) of a plain `offset` after `literal_len`
+/// literals, against the decoder's first two repeat offsets `rep`, coded and
+/// advanced as the scan codes its own hashed matches
+/// ([`hashed_off_base`](super::fast_kernel::kernel::hashed_off_base)). For a
+/// sequence that reaches the Fast backend's report from elsewhere (a long
+/// match, a sequence producer), so the scan's sequences after it read the
+/// same history.
+pub(crate) fn fast_wire_offset(rep: &mut [u32; 2], offset: usize, literal_len: usize) -> usize {
+    let (mut rep1, mut rep2) = (rep[0] as usize, rep[1] as usize);
+    let off_base =
+        super::fast_kernel::kernel::hashed_off_base(&mut rep1, &mut rep2, offset, literal_len);
+    *rep = [rep1 as u32, rep2 as u32];
+    off_base
+}
+
+/// The plain offset of a wire offset the Fast backend reported after
+/// `literal_len` literals, against `rep`, which it advances as
+/// [`fast_wire_offset`] did: the inverse of that coding.
+pub(crate) fn fast_plain_offset(rep: &mut [u32; 2], off_base: usize, literal_len: usize) -> usize {
+    // The Fast backend names no repeat but the one its literal count selects.
+    debug_assert!(off_base == 1 || off_base > 3, "wire offset {off_base}");
+    if off_base > 3 {
+        let offset = off_base - 3;
+        *rep = [offset as u32, rep[0]];
+        offset
+    } else if literal_len == 0 {
+        rep.swap(0, 1);
+        rep[0] as usize
+    } else {
+        rep[0] as usize
+    }
+}
+
 /// Whether every position an owned history can reach fits a tagged slot: the
 /// history drains back to one window once an append would pass twice that, so
 /// it never holds more than two windows and one pending block.
@@ -2795,9 +2781,15 @@ fn run_fast_kernel_block(
     rep_in: [u32; 2],
     step_size: usize,
     use_cmov: bool,
-    mut handle_sequence: impl FnMut(Sequence),
+    bmi2: bool,
+    sink: &mut impl FastSink,
 ) -> [u32; 2] {
     use super::fast_kernel::kernel::compress_block_fast_split;
+    #[cfg(not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        feature = "kernel-avx2"
+    )))]
+    let _ = bmi2;
     // Dispatch on (mls, use_cmov, tagged): each triple monomorphises the
     // kernel hot loop independently. A table is tagged only under the cmov
     // probe (see `reset`), so the branch probe dispatches to the bare kernel
@@ -2818,9 +2810,37 @@ fn run_fast_kernel_block(
                     hash_table,
                     rep_in,
                     step_size,
-                    &mut handle_sequence,
+                    sink,
                 )
             } else {
+                #[cfg(all(
+                    any(target_arch = "x86", target_arch = "x86_64"),
+                    feature = "kernel-avx2"
+                ))]
+                if bmi2 {
+                    // SAFETY: `bmi2` holds only when the encoder's tier is
+                    // `Avx2Bmi2`, which detection grants on a CPU with BMI2
+                    // (`kernel_tier_has_bmi2`).
+                    return finish_fast_block(
+                        unsafe {
+                            super::fast_kernel::kernel::compress_block_fast_bmi2::<
+                                $mls,
+                                $cmov,
+                                $tagged,
+                            >(
+                                history,
+                                origin,
+                                block_start,
+                                bounds,
+                                hash_table,
+                                rep_in,
+                                step_size,
+                                sink,
+                            )
+                        },
+                        sink,
+                    );
+                }
                 compress_block_fast::<$mls, $cmov, $tagged>(
                     history,
                     origin,
@@ -2829,7 +2849,7 @@ fn run_fast_kernel_block(
                     hash_table,
                     rep_in,
                     step_size,
-                    &mut handle_sequence,
+                    sink,
                 )
             }
         };
@@ -2855,15 +2875,43 @@ fn run_fast_kernel_block(
              got mls={mls}, which means the table was bypassed",
         ),
     };
+    finish_fast_block(result, sink)
+}
 
-    // Emit terminal literals if the kernel left a tail.
+/// The block's trailing literals reported to `sink`, and the repcodes the
+/// scan leaves for the next block.
+#[inline(always)]
+fn finish_fast_block(
+    result: super::fast_kernel::kernel::FastBlockResult,
+    sink: &mut impl FastSink,
+) -> [u32; 2] {
     if result.tail_literals_len > 0 {
-        handle_sequence(Sequence::Literals {
-            len: result.tail_literals_len,
-        });
+        sink.literals(result.tail_literals_len);
     }
-
     result.rep
+}
+
+/// Whether the encoder's kernel tier (`select_kernel`) has BMI2. Detection
+/// grants `Avx2Bmi2` only on a CPU with AVX2 and BMI2, and a capped tier
+/// (`cpu_allows`) keeps the baseline build.
+fn kernel_tier_has_bmi2() -> bool {
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        feature = "kernel-avx2"
+    ))]
+    {
+        matches!(
+            crate::encoding::fastpath::select_kernel(),
+            crate::encoding::fastpath::FastpathKernel::Avx2Bmi2
+        )
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        feature = "kernel-avx2"
+    )))]
+    {
+        false
+    }
 }
 
 /// Dictionary-primed counterpart of [`run_fast_kernel_block`]: dispatches the
@@ -2883,7 +2931,7 @@ fn run_fast_kernel_block_dict(
     step_size: usize,
     mls: u32,
     use_cmov: bool,
-    mut handle_sequence: impl FnMut(Sequence),
+    sink: &mut impl FastSink,
 ) -> [u32; 2] {
     use super::fast_kernel::kernel::compress_block_fast_dict;
 
@@ -2898,7 +2946,7 @@ fn run_fast_kernel_block_dict(
                 dict_end,
                 rep_in,
                 step_size,
-                &mut handle_sequence,
+                sink,
             )
         };
     }
@@ -2917,9 +2965,7 @@ fn run_fast_kernel_block_dict(
     };
 
     if result.tail_literals_len > 0 {
-        handle_sequence(Sequence::Literals {
-            len: result.tail_literals_len,
-        });
+        sink.literals(result.tail_literals_len);
     }
 
     result.rep

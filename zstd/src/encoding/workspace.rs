@@ -464,7 +464,17 @@ impl Workspace {
             && previous.len == count;
         if !kept {
             if !(self.zeroed && empty.is_zero()) {
-                region.fill(empty);
+                // Zeros as one memset, as upstream clears its tables
+                // (`ZSTD_cwksp_clean_tables`): `empty` is a runtime value, so
+                // the per-value loop below never becomes one, and on i686 it
+                // stored a word at a time, 20 thousand instructions per 10 KiB
+                // frame at level 1 with the store buffer full a quarter of the
+                // time.
+                if empty.is_zero() {
+                    region.zero();
+                } else {
+                    region.fill(empty);
+                }
             } else if !sparse && self.frame_touches_every_page(region_bytes::<T>(count)) {
                 // A zeroed allocation already holds the zeros, but left
                 // demand-zero each page faults twice: the match finder's first

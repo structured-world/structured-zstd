@@ -3777,6 +3777,44 @@ fn a_zero_offset_sequence_is_refused_rather_than_executed() {
         .expect_err("decode_all_to_vec must refuse the frame");
 }
 
+/// `decode_all_to_vec` writes no further into the vector's spare capacity than
+/// the frames' decompressed bound plus the copy slack. Zeroing the whole spare
+/// capacity made a reused 64 KiB vector cost a 64 KiB memset per small frame,
+/// fifty times the decode of a 64-byte frame. Two concatenated frames are
+/// decoded, so the bound is the sum over frames, and the bytes past it keep
+/// the marker they were given.
+#[test]
+fn decode_all_to_vec_leaves_capacity_past_the_bound_untouched() {
+    const MARK: u8 = 0xAA;
+    let first: Vec<u8> = (0..64u8).collect();
+    let second: Vec<u8> = (0..100u8).map(|i| i % 7).collect();
+    let mut frames = crate::encoding::compress_to_vec(first.as_slice(), CompressionLevel::Fastest);
+    frames.extend(crate::encoding::compress_to_vec(
+        second.as_slice(),
+        CompressionLevel::Fastest,
+    ));
+
+    let mut out: Vec<u8> = Vec::with_capacity(1 << 16);
+    out.resize(out.capacity(), MARK);
+    out.clear();
+    FrameDecoder::new()
+        .decode_all_to_vec(frames.as_slice(), &mut out)
+        .unwrap();
+
+    let mut expected = first.clone();
+    expected.extend_from_slice(&second);
+    assert_eq!(out, expected);
+    let touched = expected.len() + crate::WILDCOPY_OVERLENGTH;
+    let spare = out.spare_capacity_mut();
+    let past_bound = &spare[touched - expected.len()..];
+    // SAFETY: every byte of the allocation was written with `MARK` before the
+    // vector was cleared, and clearing does not de-initialise memory.
+    let untouched = past_bound
+        .iter()
+        .all(|byte| unsafe { byte.assume_init() } == MARK);
+    assert!(untouched, "spare capacity past the bound was written");
+}
+
 /// A `FrameDecoder` and everything it owns inline must stay small enough to
 /// live in a kernel task's stack frame. With the FSE sequence tables held by
 /// value the decoder was ~14 KiB, and a `panic = "abort"` build (every

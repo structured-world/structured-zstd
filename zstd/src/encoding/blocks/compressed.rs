@@ -500,39 +500,43 @@ struct RawSequence {
 }
 
 /// Where the literal-length code starts in `ll`; its extra-bit width follows
-/// six bits higher.
+/// eight bits higher.
 const LL_CODE_SHIFT: u32 = 17;
 /// Where the match-length code starts in `ml`; its width follows likewise.
 const ML_CODE_SHIFT: u32 = 18;
 
 impl RawSequence {
-    /// Stores each length's code and extra-bit width above the length.
+    /// Stores each length's code and extra-bit width above the length, each
+    /// given as `code | bits << 8`, the form the code tables hold, so a short
+    /// length's pair goes in with one shift. A code is below 64 and a width
+    /// below 32, so the pair takes 13 bits: 17 + 13 and 18 + 13 fit 32.
     #[inline(always)]
-    fn set_codes(&mut self, ll_code: u8, ll_bits: usize, ml_code: u8, ml_bits: usize) {
-        debug_assert!(ll_code < 64 && ml_code < 64 && ll_bits < 32 && ml_bits < 32);
+    fn set_codes(&mut self, ll_code_bits: u32, ml_code_bits: u32) {
+        debug_assert!(ll_code_bits & 0xFF < 64 && ll_code_bits >> 8 < 32);
+        debug_assert!(ml_code_bits & 0xFF < 64 && ml_code_bits >> 8 < 32);
         debug_assert!(self.ll >> LL_CODE_SHIFT == 0 && self.ml >> ML_CODE_SHIFT == 0);
-        self.ll |= (ll_code as u32 | (ll_bits as u32) << 6) << LL_CODE_SHIFT;
-        self.ml |= (ml_code as u32 | (ml_bits as u32) << 6) << ML_CODE_SHIFT;
+        self.ll |= ll_code_bits << LL_CODE_SHIFT;
+        self.ml |= ml_code_bits << ML_CODE_SHIFT;
     }
 
     #[inline(always)]
     fn ll_code(&self) -> u8 {
-        (self.ll >> LL_CODE_SHIFT & 63) as u8
+        (self.ll >> LL_CODE_SHIFT) as u8
     }
 
     #[inline(always)]
     fn ll_bits(&self) -> usize {
-        (self.ll >> (LL_CODE_SHIFT + 6)) as usize
+        (self.ll >> (LL_CODE_SHIFT + 8)) as usize
     }
 
     #[inline(always)]
     fn ml_code(&self) -> u8 {
-        (self.ml >> ML_CODE_SHIFT & 63) as u8
+        (self.ml >> ML_CODE_SHIFT) as u8
     }
 
     #[inline(always)]
     fn ml_bits(&self) -> usize {
-        (self.ml >> (ML_CODE_SHIFT + 6)) as usize
+        (self.ml >> (ML_CODE_SHIFT + 8)) as usize
     }
 
     /// The offset code, which is also its extra-bit width (upstream's
@@ -901,14 +905,20 @@ fn collect_block_sequences<M: Matcher, K: EncodeTier>(
     // back by position, so no sequence may follow them.
     let mut tail = 0usize;
     let sequences = &mut parts.sequences;
-    // The Fast band codes each offset as it is emitted, against the history the
-    // block starts from. Upstream decides the offBase at the store
-    // (`ZSTD_storeSeq` in `zstd_fast.c`); here the derivation is inlined at
-    // each of the kernel's emit sites, where the rep-or-explicit outcome is
-    // nearly fixed per site and predicts, instead of in a later pass where every
-    // sequence waits on the history the previous one rotated. A block written
-    // raw restores `offset_hist`, so the next block starts from the decoder's
-    // history either way.
+    // The Fast band's sequences are coded as they are found, against the
+    // history the block starts from. The Fast scan reports them coded itself:
+    // it knows at each store whether it took a repcode, and codes it there as
+    // upstream's `ZSTD_storeSeq` call sites do (`zstd_fast.c`), against the
+    // first two repeat offsets, handed to it here and taken back after the
+    // block. The rest of the band (Dfast, a matcher from outside the crate)
+    // reports plain offsets, coded here at each emit site, where the
+    // rep-or-explicit outcome is nearly fixed per site and predicts. A block
+    // written raw restores `offset_hist`, so the next block starts from the
+    // decoder's history either way.
+    //
+    // After a block the Fast scan coded, `offset_hist[2]` is not kept: the
+    // band never codes against it, and upstream's fast compressor writes back
+    // only `rep[0..1]` as well.
     //
     // Greedy and above keep the raw offset and are coded once the partition a
     // sequence lands in is about to be encoded (`fill_and_count`), since the
@@ -925,7 +935,22 @@ fn collect_block_sequences<M: Matcher, K: EncodeTier>(
     // matcher type.
     match state.matcher.builtin_driver() {
         Some(driver) => {
-            builtin_block_sequences::<K>(driver, &mut tail, sequences, code_offsets, &mut hist);
+            let scan_codes = driver.begin_block_offsets(&hist);
+            // A coded block must be read as one (`fill_and_count`).
+            debug_assert!(!scan_codes || code_offsets);
+            let sink_codes = code_offsets && !scan_codes;
+            if !(scan_codes && fast_block_sequences::<K>(driver, &mut tail, sequences)) {
+                builtin_block_sequences::<K>(driver, &mut tail, sequences, sink_codes, &mut hist);
+            }
+            if scan_codes {
+                if crate::encoding::simple::fast_kernel::kernel::SCAN_CODES_DECODER_REPEATS {
+                    let [rep0, rep1] = driver.fast_repeat_offsets();
+                    hist[0] = rep0;
+                    hist[1] = rep1;
+                } else {
+                    name_repeats(sequences, &mut hist);
+                }
+            }
             // The unchecked push rests on every built-in sequence covering the
             // frame's sequence floor; checked here, after the search, so the
             // record inlined in the match loop carries nothing for it.
@@ -983,6 +1008,121 @@ fn builtin_block_sequences<K: EncodeTier>(
     driver.start_matching_with::<K>(move |seq| {
         record_builtin_sequence(seq, tail, sequences, code_offsets, hist)
     });
+}
+
+/// The block's Fast scan stored straight into `sequences` through a cursor the
+/// scan keeps, as upstream's `ZSTD_storeSeq` advances `seqStore->sequences`,
+/// and whether it ran ([`MatchGeneratorDriver::fast_scan_block`]). The scan
+/// reports wire offsets, stored as they come.
+///
+/// [`MatchGeneratorDriver::fast_scan_block`]: crate::encoding::match_generator::MatchGeneratorDriver::fast_scan_block
+fn fast_block_sequences<K: EncodeTier>(
+    driver: &mut crate::encoding::match_generator::MatchGeneratorDriver,
+    tail: &mut usize,
+    sequences: &mut RegionVec<RawSequence>,
+) -> bool {
+    let start = sequences.as_mut_ptr();
+    let filled = sequences.len();
+    // SAFETY: `filled` and the capacity bound the buffer.
+    let mut cursor = SequenceCursor {
+        next: unsafe { start.add(filled) },
+        tail: 0,
+        #[cfg(debug_assertions)]
+        end: unsafe { start.add(sequences.capacity()) },
+    };
+    if !driver.fast_scan_block::<K>(&mut cursor) {
+        return false;
+    }
+    // SAFETY: the cursor wrote every value from `start` up to where it stands,
+    // within the capacity (`SequenceCursor::triple`).
+    unsafe {
+        let len = cursor.next.offset_from(start) as usize;
+        sequences.set_len(len);
+    }
+    *tail += cursor.tail;
+    true
+}
+
+/// Recode a block the Fast backend coded against its search's two repeats,
+/// which start from `hist` and rotate on every hashed match as upstream's
+/// search rotates them, against the decoder's: a hashed match equal to the
+/// repeat its literal count names (`rep[0]` after literals, `rep[1]` after
+/// none) is coded as that repeat (0.002-0.007% of a frame at the negative
+/// levels), and `hist` advances as the decoder will. Where the scans code the
+/// decoder's repeats themselves this is not needed (see
+/// [`SCAN_CODES_DECODER_REPEATS`]); one pass over the block's sequences, warm
+/// from the store.
+///
+/// Both pairs advance by selects, not branches: whether a sequence is a repeat
+/// and whether its literal count is zero follow the input, and as branches
+/// they mispredicted on mixed text (decodecorpus z000033) more often than the
+/// scan itself. Each step is `fast_plain_offset` then `fast_wire_offset`.
+///
+/// [`SCAN_CODES_DECODER_REPEATS`]: crate::encoding::simple::fast_kernel::kernel::SCAN_CODES_DECODER_REPEATS
+#[inline(never)]
+fn name_repeats(sequences: &mut [RawSequence], hist: &mut [u32; 3]) {
+    let (mut s0, mut s1) = (hist[0], hist[1]);
+    let (mut d0, mut d1) = (s0, s1);
+    for seq in sequences {
+        let off_base = seq.off_base;
+        // The Fast backend names no repeat but the one its literal count selects.
+        debug_assert!(off_base == 1 || off_base > 3, "wire offset {off_base}");
+        let lit0 = seq.ll == 0;
+        let hashed = off_base > 3;
+        // The search's pair: a hashed match pushes its offset; repeat 1 after
+        // no literals names and swaps in `s1`; after literals, `s0` unchanged.
+        let repeat = if lit0 { s1 } else { s0 };
+        let offset = if hashed { off_base - 3 } else { repeat };
+        s1 = if hashed | lit0 { s0 } else { s1 };
+        s0 = offset;
+        // The decoder's pair: repeat 1 names `d0` after literals, `d1` after
+        // none; anything but the first case rotates, and `d0` becomes the
+        // offset either way (the first case has it there already).
+        let named = if lit0 { d1 } else { d0 };
+        let stays = !lit0 & (offset == d0);
+        seq.off_base = if offset == named { 1 } else { offset + 3 };
+        d1 = if stays { d1 } else { d0 };
+        d0 = offset;
+    }
+    hist[0] = d0;
+    hist[1] = d1;
+}
+
+/// Where the Fast scan writes its next sequence, in the block's sequence
+/// buffer, and the block's trailing literals once it reports them.
+struct SequenceCursor {
+    next: *mut RawSequence,
+    tail: usize,
+    #[cfg(debug_assertions)]
+    end: *mut RawSequence,
+}
+
+impl crate::encoding::simple::fast_kernel::kernel::FastSink for SequenceCursor {
+    #[inline(always)]
+    fn triple(&mut self, literal_len: usize, off_base: usize, match_len: usize) {
+        debug_assert_eq!(self.tail, 0, "literals reported before a sequence");
+        debug_assert!((literal_len | match_len | off_base) <= u32::MAX as usize);
+        #[cfg(debug_assertions)]
+        assert!(self.next < self.end, "the sequence buffer is full");
+        // SAFETY: the buffer holds `max_sequences` of the largest block at the
+        // frame's sequence floor (`LevelParams::sequence_floor`), and every
+        // sequence of the built-in matcher covers at least that many bytes of
+        // the block (checked after the search in debug builds), so the cursor
+        // stays inside it.
+        unsafe {
+            self.next.write(RawSequence {
+                ll: literal_len as u32,
+                ml: match_len as u32,
+                off_base: off_base as u32,
+            });
+            self.next = self.next.add(1);
+        }
+    }
+
+    #[inline(always)]
+    fn literals(&mut self, len: usize) {
+        self.tail += len;
+    }
 }
 
 /// [`record_sequence`] for the built-in matcher, whose reports need no
@@ -2340,10 +2480,11 @@ fn code_sequence<const OFFSETS_CODED: bool>(
         seq.off_base = off_base;
         off_base
     };
-    let (ll_code, _, ll_bits) = encode_literal_length(seq.ll);
-    let (ml_code, _, ml_bits) = encode_match_len(seq.ml);
+    let ll_code_bits = literal_length_code_bits(seq.ll);
+    let ml_code_bits = match_length_code_bits(seq.ml);
+    let (ll_code, ml_code) = (ll_code_bits as u8, ml_code_bits as u8);
     let (of_code, _, _) = encode_offset(off_base);
-    seq.set_codes(ll_code, ll_bits, ml_code, ml_bits);
+    seq.set_codes(ll_code_bits, ml_code_bits);
     debug_assert!(
         usize::from(ll_code.max(ml_code).max(of_code)) < SEQUENCE_CODE_SLOTS,
         "the code functions stay inside their alphabets",
@@ -3574,6 +3715,37 @@ pub(crate) fn encode_literal_length(len: u32) -> (u8, u32, usize) {
         ((log + LL_DELTA_CODE) as u8, log as usize)
     };
     (code, len & ((1u32 << bits) - 1), bits)
+}
+
+/// A literal length's code and extra-bit width as `code | bits << 8`, the
+/// form [`RawSequence::set_codes`] stores: a table load below 64, as
+/// [`encode_literal_length`] derives them.
+#[inline(always)]
+fn literal_length_code_bits(len: u32) -> u32 {
+    if len < 64 {
+        u32::from(LL_CODE_BITS[len as usize])
+    } else {
+        // RFC 8878 3.1.1.3.2.1.1: literal-length code 35 is the last.
+        assert!(len < 131_072, "literal length out of encodable range");
+        let log = len.ilog2();
+        (log + LL_DELTA_CODE) | log << 8
+    }
+}
+
+/// [`literal_length_code_bits`] for a match length, keyed on `len - 3` as
+/// [`encode_match_len`] keys it.
+#[inline(always)]
+fn match_length_code_bits(len: u32) -> u32 {
+    debug_assert!(len >= 3, "match length {len} out of encodable range");
+    let base = len - 3;
+    if base < 128 {
+        u32::from(ML_CODE_BITS[base as usize])
+    } else {
+        // RFC 8878 3.1.1.3.2.1.1: match-length code 52 is the last.
+        assert!(base < 131_072, "match length out of encodable range");
+        let log = base.ilog2();
+        (log + ML_DELTA_CODE) | log << 8
+    }
 }
 
 /// Split a match length into its FSE symbol, the extra bits to append, and how

@@ -3,14 +3,50 @@ use crate::encoding::test_support::BlockReplay;
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// A hashed match whose offset is the repeat its literal count names is coded
+/// as repeat 1 and leaves the repeats as the decoder will hold them (RFC 8878
+/// 3.1.2.5); any other offset is the offset plus 3, shifted in. Coding the
+/// named repeat as an offset instead cost 0.002-0.007% of a frame at the
+/// negative levels.
+#[test]
+fn hashed_off_base_names_the_repeat_its_literal_count_selects() {
+    // (rep1, rep2, offset, literal_len) -> (off_base, rep1, rep2)
+    let cases = [
+        ((10, 20, 10, 3), (1, 10, 20)),  // rep1 after literals: unchanged
+        ((10, 20, 20, 3), (23, 20, 10)), // rep2 after literals: not named
+        ((10, 20, 20, 0), (1, 20, 10)),  // rep2 after none: swapped
+        ((10, 20, 10, 0), (13, 10, 10)), // rep1 after none: not named
+        ((10, 20, 30, 5), (33, 30, 10)), // new offset: shifted in
+    ];
+    for ((rep1, rep2, offset, literal_len), expected) in cases {
+        let (mut r1, mut r2) = (rep1, rep2);
+        let off_base = hashed_off_base(&mut r1, &mut r2, offset, literal_len);
+        assert_eq!(
+            (off_base, r1, r2),
+            expected,
+            "rep ({rep1}, {rep2}), offset {offset} after {literal_len} literals"
+        );
+    }
+}
+
 /// Record `seq` as `(literal bytes, offset, match_len)`, the literal bytes
-/// read from the block through `replay`; trailing literals record offset and
-/// match length 0.
-fn capture(replay: &mut BlockReplay<'_>, seq: Sequence) -> (Vec<u8>, usize, usize) {
+/// read from the block through `replay` and the offset made plain again
+/// against `rep`, the repeat offsets the kernel was handed, which it follows;
+/// trailing literals record offset and match length 0.
+fn capture(
+    replay: &mut BlockReplay<'_>,
+    rep: &mut [u32; 2],
+    seq: Sequence,
+) -> (Vec<u8>, usize, usize) {
     let (offset, match_len) = match seq {
         Sequence::Triple {
-            offset, match_len, ..
-        } => (offset, match_len),
+            literal_len,
+            offset,
+            match_len,
+        } => (
+            crate::encoding::simple::fast_matcher::fast_plain_offset(rep, offset, literal_len),
+            match_len,
+        ),
         Sequence::Literals { .. } => (0, 0),
     };
     (replay.literals(seq).to_vec(), offset, match_len)
@@ -27,7 +63,8 @@ fn run_block(
     let mut table = FastHashTable::new(hash_log, mls);
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(data);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [0, 0];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
     let result = match mls {
         4 => compress_block_fast::<4, false, false>(
             data,
@@ -137,7 +174,8 @@ fn run_block_with_rep(
     let mut table = FastHashTable::new(hash_log, 4);
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(data);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut plain_rep = rep;
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut plain_rep, seq));
     let result = compress_block_fast::<4, false, false>(
         data,
         0,
@@ -276,7 +314,8 @@ fn prefix_start_index_filter_rejects_below_window() {
 
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(&data);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [0, 0];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
     // prefix_start_index=5 blocks index 0.
     let _ = compress_block_fast::<4, false, false>(
         &data,
@@ -359,7 +398,8 @@ fn match_found_rejects_stale_entry_below_prefix_floor() {
 
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(&data[50..]);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [0, 0];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
     // prefix_start_index = 50 — match_idx=5 is below the floor and
     // must be rejected by the upstream zstd-parity prefix filter in
     // `match_found`.
@@ -419,14 +459,11 @@ fn block_just_below_hash_read_size_emits_no_sequences() {
     assert_eq!(result.tail_literals_len, data.len());
 }
 
-/// Repcode save/restore: when the incoming `rep_offset1` is
-/// larger than the addressable history (`max_rep = ip0 -
-/// prefix_start_index`), the kernel stashes it into
-/// `offset_saved1` and zeroes the live rep. If no explicit match
-/// promotes a new rep during the block, `_cleanup` must restore
-/// the saved value into the returned `rep[0]` so cross-block
-/// repcode history isn't lost. The unaffected `rep[1]` is the
-/// secondary witness that no mutation occurred mid-block.
+/// A repeat offset larger than the addressable history (`max_rep = ip0 -
+/// window_low`) is dropped from the block's search, but the decoder still
+/// holds it: with no match in the block, the returned repeats are the ones
+/// handed in, so cross-block repcode history isn't lost. Both repeats are out
+/// of range here and both must come back.
 #[test]
 fn rep_offset_save_restore_when_out_of_range() {
     // Random-looking distinct bytes — no real matches the kernel
@@ -446,7 +483,8 @@ fn rep_offset_save_restore_when_out_of_range() {
     let mut table = FastHashTable::new(10, 4);
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(&data);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [huge, 7];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
     let result = compress_block_fast::<4, false, false>(
         &data,
         0,
@@ -467,10 +505,11 @@ fn rep_offset_save_restore_when_out_of_range() {
         result.rep[0], huge,
         "out-of-range rep_offset1 must be restored verbatim across the block",
     );
-    // rep_offset2 was also out of range (max_rep ≈ 0..63, 7 > 1).
-    // Upstream zstd restores it through offset_saved2; the in-range
-    // restoration path is the second witness.
-    assert_eq!(result.rep[1], 7, "rep_offset2 (also stashed) must restore");
+    // rep_offset2 was also out of range at the block's first position.
+    assert_eq!(
+        result.rep[1], 7,
+        "rep_offset2 (also dropped) must come back"
+    );
 }
 
 /// cmov variant: same correctness contract as branch variant —
@@ -493,7 +532,8 @@ fn cmov_variant_matches_branch_variant_output() {
         let mut table = FastHashTable::new(12, 4);
         let mut tuples = alloc::vec::Vec::new();
         let mut replay = BlockReplay::new(&data);
-        let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+        let mut rep = [0, 0];
+        let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
         if use_cmov {
             let _ = compress_block_fast::<4, true, false>(
                 &data,
@@ -540,44 +580,36 @@ fn cmov_variant_matches_branch_variant_output() {
     );
 }
 
-/// Regression test for Copilot review thread on PR #219 — cmov
-/// variant must NOT report a match when `match_idx <
-/// prefix_start_index` even if the 4 bytes at `ip` happen to
-/// equal `CMOV_DUMMY`. Without the explicit `in_range`
-/// predicate the cmov path returns `true` here, producing an
-/// out-of-window match the kernel would then encode with a
-/// bogus offset.
+/// The cmov variant must NOT report a match when `match_idx <
+/// prefix_start_index` even when the 4 bytes at `ip` equal its dummy's:
+/// `CMOV_DUMMY`'s, or on i686 the bytes one past `ip`, which a run makes
+/// equal. Without the explicit `in_range` predicate the cmov path returns
+/// `true` here, producing an out-of-window match the kernel would then
+/// encode with a bogus offset. Both inputs run on every target.
 #[test]
 fn cmov_variant_rejects_out_of_window_when_ip_equals_dummy() {
-    // Layout (32 bytes total):
-    //   data[0..4]  = filler (not CMOV_DUMMY, won't accidentally match)
-    //   data[4..]   = CMOV_DUMMY bytes at position 16, so read32(ip)
-    //                 at ip_pos=16 equals read32(CMOV_DUMMY).
-    //
-    // match_idx=4 is below prefix_start=10 (out of window).
-    // ip_pos=16 satisfies `ip == base.add(ip_pos)`.
-    let mut data: alloc::vec::Vec<u8> = alloc::vec![0xAA; 32];
-    data[16] = 0x12;
-    data[17] = 0x34;
-    data[18] = 0x56;
-    data[19] = 0x78;
-    // SAFETY (test fixture): ip = base + 16; both buffers cover
-    // ≥ 4 readable bytes (data.len()=32 ≥ 16+4 and CMOV_DUMMY is
-    // 4 bytes by construction).
-    let base = data.as_ptr();
-    let ip_pos = 16usize;
-    let ip = unsafe { base.add(ip_pos) };
-    let branch_result = unsafe { match_found::<false, _>(ip, IndexBase(base), 4, 10, true) };
-    assert!(
-        !branch_result,
-        "branch variant must reject out-of-window match_idx"
-    );
-    let cmov_result = unsafe { match_found::<true, _>(ip, IndexBase(base), 4, 10, true) };
-    assert!(
-        !cmov_result,
-        "cmov variant must reject out-of-window match_idx even when \
-             ip bytes coincide with CMOV_DUMMY",
-    );
+    // A run (read32(ip) equals read32(ip + 1)), and a filler with
+    // CMOV_DUMMY's bytes at ip_pos=16. match_idx=4 is below prefix_start=10.
+    let run: alloc::vec::Vec<u8> = alloc::vec![0xAA; 32];
+    let mut at_dummy: alloc::vec::Vec<u8> = alloc::vec![0xAA; 32];
+    at_dummy[16..20].copy_from_slice(&CMOV_DUMMY);
+    for data in [&run, &at_dummy] {
+        // SAFETY (test fixture): ip = base + 16 has 16 readable bytes, and
+        // the candidate at 4 has 4.
+        let base = data.as_ptr();
+        let ip = unsafe { base.add(16) };
+        let branch_result = unsafe { match_found::<false, _>(ip, IndexBase(base), 4, 10, true) };
+        assert!(
+            !branch_result,
+            "branch variant must reject out-of-window match_idx"
+        );
+        let cmov_result = unsafe { match_found::<true, _>(ip, IndexBase(base), 4, 10, true) };
+        assert!(
+            !cmov_result,
+            "cmov variant must reject out-of-window match_idx even when \
+             ip bytes coincide with its dummy",
+        );
+    }
 }
 
 /// A candidate whose short-cache tag differs is rejected even when its bytes
@@ -648,9 +680,10 @@ fn borrowed_dict_kernel_reconstructs_via_dual_base() {
 
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(&inp);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [0, 0];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
 
-    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false>(
+    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false, _>(
         &inp,
         &dict,
         0,
@@ -768,7 +801,7 @@ fn split_window_scan_takes_the_joined_scan_parse() {
                 &mut joined_table,
                 rep,
                 step,
-                |s| joined_seqs.push(s),
+                &mut |s| joined_seqs.push(s),
             );
             split_table.clone_from(&table);
             let mut split_seqs = Vec::new();
@@ -783,7 +816,7 @@ fn split_window_scan_takes_the_joined_scan_parse() {
                 &mut split_table,
                 rep,
                 step,
-                |s| split_seqs.push(s),
+                &mut |s| split_seqs.push(s),
             );
             let what = alloc::format!("mls {MLS} cmov {CMOV} bias {bias} step {step}");
             assert!(
@@ -842,9 +875,10 @@ fn borrowed_dict_kernel_takes_a_repcode_whose_candidate_is_in_the_dictionary() {
 
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(&inp);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [offset_1, 0];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
 
-    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false>(
+    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false, _>(
         &inp,
         &dict,
         0,
@@ -911,9 +945,10 @@ fn borrowed_dict_kernel_rejects_a_short_repcode_in_the_dictionary_tail() {
 
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(&inp);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [3, 0];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
 
-    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false>(
+    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false, _>(
         &inp,
         &dict,
         0,
@@ -977,9 +1012,10 @@ fn borrowed_dict_kernel_finds_a_match_starting_in_the_dictionary_tail() {
 
     let mut tuples: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut replay = BlockReplay::new(&inp);
-    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, seq));
+    let mut rep = [0, 0];
+    let mut handle = |seq: Sequence| tuples.push(capture(&mut replay, &mut rep, seq));
 
-    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false>(
+    let result = compress_block_fast_dict_borrowed::<ScalarTier, MLS, false, _>(
         &inp,
         &dict,
         0,
