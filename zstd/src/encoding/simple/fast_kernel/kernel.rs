@@ -1262,17 +1262,20 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         // SAFETY of every slot access below: `slot0`/`slot1` are
         // `carry_slot` of `hash0`/`hash1`, kept in step with them; a hash comes
         // from hash_ptr ⇒ in-bounds; ip0 ≤ u32::MAX by the entry-point cap.
-        // Start the scan loop's body on a 64-byte line. The compiler enters the
-        // rotated loop through a 2-byte jump and aligns the body to 16 after it,
-        // so 48 bytes past a line start put the body at the next line. Only
-        // the five-byte key takes it: with a four-byte key the pin leaves the
-        // table base spilled and the loop slower than unpinned.
+        // Place the scan loop's body at a fixed offset in its 4 KiB page, so
+        // its branches keep the same low address bits (and so the same branch
+        // predictor entries) wherever the function lands. The compiler enters
+        // the rotated loop through a 2-byte jump and aligns the body to 16
+        // after it, so the body starts 16 bytes past the label below. The
+        // padding is jumped over, never executed.
         #[cfg(target_arch = "x86_64")]
         if MLS == 5 {
             unsafe {
                 core::arch::asm!(
-                    ".p2align 6",
-                    ".nops 48",
+                    "jmp 2f",
+                    ".p2align 12, 0xcc",
+                    ".skip 0x470, 0xcc",
+                    "2:",
                     options(nomem, nostack, preserves_flags)
                 )
             };
