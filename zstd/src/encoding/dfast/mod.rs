@@ -256,8 +256,8 @@ pub(crate) struct DfastMatchGenerator {
 /// shape, sized to the same `(long_hash_bits, short_hash_bits)`. Held by the
 /// shared [`DictAttach`] level-1 lifecycle; the per-tier dual-probe LOOKUP is
 /// level-2 in this backend's kernel. Slots hold a +1-biased concat index
-/// shifted by [`DFAST_TAG_BITS`] with the hash tag in the low bits
-/// (upstream `ZSTD_SHORT_CACHE`); `DFAST_EMPTY_SLOT = 0` is "no entry".
+/// with the hash tag in [`DFAST_TAG_BITS`] bits beside it ([`DFAST_TAG_MASK`],
+/// upstream `ZSTD_SHORT_CACHE`); `DFAST_EMPTY_SLOT = 0` is "no entry".
 #[derive(Debug, Default, Clone)]
 pub(crate) struct DfastDictTables {
     pub(crate) long: alloc::vec::Vec<u32>,
@@ -280,13 +280,40 @@ impl crate::encoding::dict_attach::DictTableHeap for DfastDictTables {
     }
 }
 
-/// Upstream `ZSTD_SHORT_CACHE_TAG_BITS`: the low bits of a tagged slot hold a
-/// hash tag so a probe rejects most collisions without touching the candidate's
-/// bytes (every untagged collision on incompressible input is a cache miss).
-/// The dictionary tables are always tagged; the live tables are when their
+/// Upstream `ZSTD_SHORT_CACHE_TAG_BITS`: bits of a tagged slot hold a hash tag
+/// so a probe rejects most collisions without touching the candidate's bytes
+/// (every untagged collision on incompressible input is a cache miss). The
+/// dictionary tables are always tagged; the live tables are when their
 /// positions fit what is left of the slot ([`DFAST_TAGGED_WINDOW_LIMIT`]).
 pub(crate) const DFAST_TAG_BITS: u32 = 8;
-const DFAST_TAG_MASK: u32 = (1 << DFAST_TAG_BITS) - 1;
+/// Whether the tag sits above the position ([`DFAST_TAG_MASK`]). Above it,
+/// xoring the probe's tag into the word leaves the position itself on a match
+/// and a value above every position on a mismatch, so neither the gate nor a
+/// store shifts: fewer instructions where registers are scarce (32-bit). Below
+/// it, as upstream, the gate rotates the xored tag to the top, which the 64-bit
+/// build does more cheaply than masking the position out.
+const DFAST_TAG_HIGH: bool = cfg!(target_pointer_width = "32");
+/// How far a tagged slot's position is shifted up (0 with the tag above it).
+const DFAST_POS_SHIFT: u32 = if DFAST_TAG_HIGH { 0 } else { DFAST_TAG_BITS };
+/// One past the tag field's top bit, counted from the slot word's bit 0.
+const DFAST_TAG_TOP: u32 = if DFAST_TAG_HIGH {
+    u32::BITS
+} else {
+    DFAST_TAG_BITS
+};
+/// The tag's bits of a tagged slot word.
+const DFAST_TAG_MASK: u32 =
+    (!0 >> (u32::BITS - DFAST_TAG_BITS)) << (DFAST_TAG_TOP - DFAST_TAG_BITS);
+
+/// The +1-biased position a tagged slot word holds.
+#[inline(always)]
+const fn dfast_tagged_pos(word: u32) -> u32 {
+    if DFAST_TAG_HIGH {
+        word & !DFAST_TAG_MASK
+    } else {
+        word >> DFAST_TAG_BITS
+    }
+}
 /// Largest dictionary the tagged slots can index (`(index + 1) << 8` must fit
 /// `u32`); larger dictionaries take the copy path.
 pub(crate) const DFAST_ATTACH_DICT_MAX_LEN: usize = (1usize << (32 - DFAST_TAG_BITS)) - 2;
@@ -415,35 +442,34 @@ fn dfast_slot(mixed: u64, shift: usize) -> usize {
 }
 
 /// The tag of a hash product whose top bits (above `shift`) form the slot
-/// index: the `DFAST_TAG_BITS` bits right below the index.
+/// index: the `DFAST_TAG_BITS` bits right below the index, in the slot word's
+/// tag field ([`DFAST_TAG_MASK`]).
 #[inline(always)]
 fn dfast_tag(mixed: u64, shift: usize) -> u32 {
-    ((mixed >> (shift - DFAST_TAG_BITS as usize)) as u32) & DFAST_TAG_MASK
+    ((mixed >> (shift - DFAST_TAG_TOP as usize)) as u32) & DFAST_TAG_MASK
 }
 
-/// How far a hash product shifts down to leave the slot index and, with
-/// `TAGGED`, the tag below it: one count per table where the slot and the tag
-/// would each need their own.
+/// How far a hash product shifts down to leave the slot index above the tag
+/// field ([`DFAST_TAG_TOP`] bits), with `TAGGED`: one count per table where
+/// the slot and the tag would each need their own. A table holds at most 2^30
+/// slots, so the count stays positive.
 #[inline(always)]
 const fn dfast_key_shift<const TAGGED: bool>(shift: usize) -> usize {
     if TAGGED {
-        shift - DFAST_TAG_BITS as usize
+        shift - DFAST_TAG_TOP as usize
     } else {
         shift
     }
 }
 
 /// The slot index and tag ([`dfast_slot`], [`dfast_tag`]) of a hash product,
-/// from the one shift [`dfast_key_shift`] gives: the slot is the high part of
-/// the shifted product and the tag its low byte (0 untagged).
+/// from the one shift [`dfast_key_shift`] gives: the slot is the shifted
+/// product above [`DFAST_TAG_TOP`] and the tag its field below (0 untagged).
 #[inline(always)]
 fn dfast_slot_and_tag<const TAGGED: bool>(mixed: u64, key_shift: usize) -> (usize, u32) {
     let key = mixed >> key_shift;
     if TAGGED {
-        (
-            (key >> DFAST_TAG_BITS) as usize,
-            key as u32 & DFAST_TAG_MASK,
-        )
+        ((key >> DFAST_TAG_TOP) as usize, key as u32 & DFAST_TAG_MASK)
     } else {
         (key as usize, 0)
     }
@@ -453,7 +479,7 @@ fn dfast_slot_and_tag<const TAGGED: bool>(mixed: u64, key_shift: usize) -> (usiz
 #[inline(always)]
 const fn live_slot_with_tag<const TAGGED: bool>(packed: u32, tag: u32) -> u32 {
     if TAGGED {
-        (packed << DFAST_TAG_BITS) | tag
+        (packed << DFAST_POS_SHIFT) | tag
     } else {
         packed
     }
@@ -461,12 +487,12 @@ const fn live_slot_with_tag<const TAGGED: bool>(packed: u32, tag: u32) -> u32 {
 
 /// The word a live slot stores for the packed position `packed` under the
 /// hash product `mixed`: the bare position, or with `TAGGED` the position
-/// above the hash's tag. The format is a constant of the caller, chosen once
+/// beside the hash's tag. The format is a constant of the caller, chosen once
 /// above its loop, so neither form carries the other's shift and mask.
 #[inline(always)]
 fn live_slot<const TAGGED: bool>(packed: u32, mixed: u64, shift: usize) -> u32 {
     if TAGGED {
-        (packed << DFAST_TAG_BITS) | dfast_tag(mixed, shift)
+        (packed << DFAST_POS_SHIFT) | dfast_tag(mixed, shift)
     } else {
         packed
     }
@@ -653,7 +679,7 @@ impl DfastMatchGenerator {
         if !self.tagged {
             word
         } else if word & DFAST_TAG_MASK == dfast_tag(mixed, shift) {
-            word >> DFAST_TAG_BITS
+            dfast_tagged_pos(word)
         } else {
             DFAST_EMPTY_SLOT
         }
@@ -700,14 +726,22 @@ impl DfastMatchGenerator {
     /// tag. Advance `position_base` by the same amount so future inserts
     /// continue from the rebased origin.
     fn reduce(&mut self, reducer: u32) {
-        let shift = if self.tagged { DFAST_TAG_BITS } else { 0 };
-        // A tagged table's reducer is below 2^24, so the shift stays inside
-        // `u32`.
-        let floor = ((reducer + 1) << shift) - 1;
-        let slot_reducer = reducer << shift;
+        // A tagged word's tag stays. A tagged table's reducer is below 2^24,
+        // so shifted to the position field it stays inside `u32`.
+        let tagged = self.tagged;
+        let slot_reducer = if tagged {
+            reducer << DFAST_POS_SHIFT
+        } else {
+            reducer
+        };
         let shift_slots = |slots: &mut [u32]| {
             for slot in slots.iter_mut() {
-                *slot = if *slot <= floor {
+                let pos = if tagged {
+                    dfast_tagged_pos(*slot)
+                } else {
+                    *slot
+                };
+                *slot = if pos <= reducer {
                     DFAST_EMPTY_SLOT
                 } else {
                     *slot - slot_reducer
@@ -1339,7 +1373,7 @@ impl DfastMatchGenerator {
                 live.copy_from_slice(index);
             } else {
                 for (slot, &word) in live.iter_mut().zip(index) {
-                    *slot = word >> DFAST_TAG_BITS;
+                    *slot = dfast_tagged_pos(word);
                 }
             }
         };
@@ -1590,7 +1624,7 @@ impl DfastMatchGenerator {
                 // with the next `DFAST_TAG_BITS` bits of the hash, so a
                 // probe rejects a colliding slot on the tag alone, without
                 // loading the dictionary bytes.
-                let index = ((pos as u32) + 1) << DFAST_TAG_BITS;
+                let index = ((pos as u32) + 1) << DFAST_POS_SHIFT;
                 *short_ptr.add(short_idx) = index | dfast_tag(short_mixed, short_shift);
                 *long_ptr.add(long_idx) = index | dfast_tag(long_mixed, long_shift);
             }
@@ -1604,7 +1638,7 @@ impl DfastMatchGenerator {
                 let short_mixed = short_key_at(load_ptr, concat_len - pos, mls).wrapping_mul(PRIME);
                 let short_idx = dfast_slot(short_mixed, short_shift);
                 *short_ptr.add(short_idx) =
-                    (((pos as u32) + 1) << DFAST_TAG_BITS) | dfast_tag(short_mixed, short_shift);
+                    (((pos as u32) + 1) << DFAST_POS_SHIFT) | dfast_tag(short_mixed, short_shift);
             }
             pos += 1;
         }
@@ -3037,10 +3071,11 @@ macro_rules! start_matching_fast_loop_body {
         // table are four invariants the scan cannot keep in registers.
         let short_key_shift = dfast_key_shift::<{ $tagged }>(64 - $self.short_hash_bits);
         let long_key_shift = dfast_key_shift::<{ $tagged }>(64 - $self.long_hash_bits);
-        // Tagged slots are `packed << DFAST_TAG_BITS | tag`. `$tagged` is a
-        // const, so every tag term below folds away on the untagged kernel.
+        // Tagged slots are `packed << DFAST_POS_SHIFT | tag`. `$tagged` is a
+        // const, so every tag term below folds away on the untagged kernel,
+        // and the shift and rotate with the tag above the position.
         debug_assert_eq!($tagged, $self.tagged, "kernel and table disagree on the slot format");
-        let tag_shift: u32 = if $tagged { DFAST_TAG_BITS } else { 0 };
+        let tag_shift: u32 = if $tagged { DFAST_POS_SHIFT } else { 0 };
         let mut pos = 1usize;
         let mut literals_start = 0usize;
 
@@ -3615,9 +3650,10 @@ macro_rules! start_matching_fast_loop_body {
                 // beyond its own input. `packed_curr` is the cursor in the same
                 // space and is already in hand for the stores below.
                 // Tag, floor and cursor are ONE unsigned compare: xoring the
-                // expected tag clears the word's low bits only on a match, and
-                // rotating them to the top makes any mismatch a value above
-                // every position, so `slot - floor < cursor - floor` admits
+                // expected tag clears the tag field only on a match, and with
+                // the field rotated to the top (already there with the tag
+                // above the position) any mismatch is a value above every
+                // position, so `slot - floor < cursor - floor` admits
                 // exactly a populated, matching, in-window slot, and leaves the
                 // slot itself in hand. Three short-circuit tests let the
                 // compiler order them, and it tested the tag first: then a slot
@@ -4458,7 +4494,7 @@ macro_rules! start_matching_dict_loop_body {
                         // position past every byte and fails the bound below, so
                         // no emptiness test is spent on it, as upstream spends none.
                         if dfast_branch!(6, (dl & DFAST_TAG_MASK) == dl_tag) {
-                            let dp = ((dl >> DFAST_TAG_BITS) as usize).wrapping_sub(1);
+                            let dp = (dfast_tagged_pos(dl) as usize).wrapping_sub(1);
                             if dfast_branch!(7, dp < dict_end) {
                                 debug_assert!(dp + HASH_READ_SIZE <= dict_end);
                                 // SAFETY: dict long slots were written only for
@@ -4514,7 +4550,7 @@ macro_rules! start_matching_dict_loop_body {
                         let mut found = usize::MAX;
                         // An empty slot fails the bound, as for the long probe.
                         if dfast_branch!(11, (ds & DFAST_TAG_MASK) == ds_tag) {
-                            let dp = ((ds >> DFAST_TAG_BITS) as usize).wrapping_sub(1);
+                            let dp = (dfast_tagged_pos(ds) as usize).wrapping_sub(1);
                             if dfast_branch!(12, dp < dict_end) {
                                 debug_assert!(dp + 4 <= dict_end);
                                 // SAFETY: dict short slots were written only for
@@ -4617,7 +4653,7 @@ macro_rules! start_matching_dict_loop_body {
                             // SAFETY: the index is below the dict long table's length.
                             let dl1 = unsafe { *dict_long_ptr.add(dl1_slot) };
                             if dfast_branch!(20, (dl1 & DFAST_TAG_MASK) == dl1_tag) {
-                                let dp1 = ((dl1 >> DFAST_TAG_BITS) as usize).wrapping_sub(1);
+                                let dp1 = (dfast_tagged_pos(dl1) as usize).wrapping_sub(1);
                                 if dp1 < dict_end {
                                     debug_assert!(dp1 + HASH_READ_SIZE <= dict_end);
                                     // SAFETY: as for the dict long probe above.

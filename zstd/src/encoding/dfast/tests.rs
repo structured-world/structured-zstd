@@ -12,6 +12,12 @@ fn bound(workspace: &mut Workspace, tagged: bool) -> DfastMatchGenerator {
     matcher
 }
 
+/// The tagged slot word for the +1-biased position `pos` under the 8-bit tag
+/// `tag`, in this build's slot format.
+fn tagged_word(pos: u32, tag: u32) -> u32 {
+    live_slot_with_tag::<true>(pos, tag << (DFAST_TAG_TOP - DFAST_TAG_BITS))
+}
+
 /// Inserting a block of one repeated byte stores only its last long and last
 /// short position and leaves both tables exactly as inserting every position
 /// does: the others share those two keys and are overwritten in turn. After
@@ -66,14 +72,14 @@ fn a_tagged_rebase_moves_positions_and_keeps_tags() {
     let mut workspace = Workspace::new();
     let mut matcher = bound(&mut workspace, true);
     let base = matcher.position_base;
-    let keep = ((DFAST_TAGGED_REBASE + 500) << DFAST_TAG_BITS) | 0x5A;
-    let drop = (DFAST_TAGGED_REBASE << DFAST_TAG_BITS) | 0xFF;
+    let keep = tagged_word(DFAST_TAGGED_REBASE + 500, 0x5A);
+    let drop = tagged_word(DFAST_TAGGED_REBASE, 0xFF);
     matcher.tables.as_mut_slice()[3] = keep;
     matcher.tables.as_mut_slice()[4] = drop;
 
     matcher.reduce(DFAST_TAGGED_REBASE);
 
-    assert_eq!(matcher.tables[3], (500 << DFAST_TAG_BITS) | 0x5A);
+    assert_eq!(matcher.tables[3], tagged_word(500, 0x5A));
     assert_eq!(matcher.tables[4], DFAST_EMPTY_SLOT);
     assert_eq!(
         matcher.position_base,
@@ -92,7 +98,7 @@ fn a_tagged_table_rebases_within_its_range_and_keeps_the_window() {
     let base = matcher.position_base;
     let near = base + DFAST_TAGGED_MAX_REL - DFAST_TAGGED_WINDOW_LIMIT;
     let slot = matcher.pack_slot(near);
-    matcher.tables.as_mut_slice()[7] = (slot << DFAST_TAG_BITS) | 1;
+    matcher.tables.as_mut_slice()[7] = tagged_word(slot, 1);
 
     let far = base + DFAST_TAGGED_MAX_REL + 1;
     matcher.ensure_room_for(far);
@@ -100,9 +106,13 @@ fn a_tagged_table_rebases_within_its_range_and_keeps_the_window() {
     assert!(far - matcher.position_base <= DFAST_TAGGED_MAX_REL);
     let kept = matcher.tables[7];
     assert_ne!(kept, DFAST_EMPTY_SLOT, "a slot within the window survives");
-    assert_eq!(kept & DFAST_TAG_MASK, 1, "and keeps its tag");
     assert_eq!(
-        matcher.position_base + ((kept >> DFAST_TAG_BITS) as usize) - 1,
+        kept & DFAST_TAG_MASK,
+        tagged_word(0, 1),
+        "and keeps its tag"
+    );
+    assert_eq!(
+        matcher.position_base + (dfast_tagged_pos(kept) as usize) - 1,
         near,
         "and still names the same position",
     );
