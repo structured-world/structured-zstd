@@ -551,6 +551,34 @@ fn entry_count(hash_log: u32) -> usize {
     entries
 }
 
+/// `$u * $factor` (wrapping), the factor read from memory on x86_64: a 64-bit
+/// constant otherwise costs a 10-byte `movabs` (two uop-cache slots) beside
+/// the multiply at every hash of the scan loop, and register pressure makes
+/// the compiler rematerialise it per hash rather than keep it live.
+macro_rules! mul_by_folded_prime {
+    ($u:expr, $factor:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        {
+            static FACTOR: u64 = $factor;
+            let mut x: u64 = $u;
+            // SAFETY: reads only the immutable static named by the operand.
+            unsafe {
+                core::arch::asm!(
+                    "imul {x}, qword ptr [rip + {f}]",
+                    x = inout(reg) x,
+                    f = sym FACTOR,
+                    options(pure, readonly, nostack)
+                )
+            };
+            x
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            ($u).wrapping_mul($factor)
+        }
+    }};
+}
+
 /// Free-function form of [`FastHashTable::hash_ptr`] taking `hash_log`
 /// explicitly so a hot loop can hoist it into a register once (via
 /// [`FastHashTable::hot_state`]) instead of re-reading `self.hash_log` per
@@ -576,22 +604,32 @@ pub(crate) unsafe fn hash_ptr_raw<const MLS: u32>(ptr: *const u8, hash_log: u32)
         5 => {
             // SAFETY: caller guarantees ≥8 readable bytes (wide u64 load).
             let u = unsafe { core::ptr::read_unaligned(ptr.cast::<u64>()) }.to_le();
-            hash_top_bits((u << (64 - 40)).wrapping_mul(PRIME_5_BYTES), hash_log)
+            // `(u << s) * p == u * (p << s)` modulo 2^64.
+            hash_top_bits(
+                mul_by_folded_prime!(u, PRIME_5_BYTES << (64 - 40)),
+                hash_log,
+            )
         }
         6 => {
             // SAFETY: caller guarantees ≥8 readable bytes (u64 load).
             let u = unsafe { core::ptr::read_unaligned(ptr.cast::<u64>()) }.to_le();
-            hash_top_bits((u << (64 - 48)).wrapping_mul(PRIME_6_BYTES), hash_log)
+            hash_top_bits(
+                mul_by_folded_prime!(u, PRIME_6_BYTES << (64 - 48)),
+                hash_log,
+            )
         }
         7 => {
             // SAFETY: caller guarantees ≥8 readable bytes (u64 load).
             let u = unsafe { core::ptr::read_unaligned(ptr.cast::<u64>()) }.to_le();
-            hash_top_bits((u << (64 - 56)).wrapping_mul(PRIME_7_BYTES), hash_log)
+            hash_top_bits(
+                mul_by_folded_prime!(u, PRIME_7_BYTES << (64 - 56)),
+                hash_log,
+            )
         }
         8 => {
             // SAFETY: caller guarantees ≥8 readable bytes (full u64).
             let u = unsafe { core::ptr::read_unaligned(ptr.cast::<u64>()) }.to_le();
-            hash_top_bits(u.wrapping_mul(PRIME_8_BYTES), hash_log)
+            hash_top_bits(mul_by_folded_prime!(u, PRIME_8_BYTES), hash_log)
         }
         _ => {
             debug_assert!(false, "unsupported MLS {MLS}");
