@@ -606,7 +606,7 @@ unsafe fn match_found<const USE_CMOV: bool, W: ScanWindow>(
         // (`ip` has ≥ 8 by the caller's contract, so `ip + 1` has 4;
         // base+match_pos has ≥ 4 by the bounds check above).
         let in_range = match_idx >= prefix_start_index;
-        let dummy = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+        let dummy = if cfg!(target_arch = "x86") {
             ip.wrapping_add(1)
         } else {
             CMOV_DUMMY.as_ptr()
