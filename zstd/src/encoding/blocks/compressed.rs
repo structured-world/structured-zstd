@@ -1080,7 +1080,9 @@ fn name_repeats(sequences: &mut [RawSequence], hist: &mut [u32; 3]) {
         // offset either way (the first case has it there already).
         let named = if lit0 { d1 } else { d0 };
         let stays = !lit0 & (offset == d0);
-        seq.off_base = if offset == named { 1 } else { offset + 3 };
+        // Marked unpredictable: as a plain `if`, the i686 build turned this
+        // select into a branch, which mispredicted on structured text.
+        seq.off_base = core::hint::select_unpredictable(offset == named, 1, offset + 3);
         d1 = if stays { d1 } else { d0 };
         d0 = offset;
     }
