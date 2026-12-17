@@ -1264,15 +1264,19 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         // from hash_ptr ⇒ in-bounds; ip0 ≤ u32::MAX by the entry-point cap.
         // Start the scan loop's body on a 64-byte line. The compiler enters the
         // rotated loop through a 2-byte jump and aligns the body to 16 after it,
-        // so 48 bytes past a line start put the body at the next line.
+        // so 48 bytes past a line start put the body at the next line. Only
+        // the five-byte key takes it: with a four-byte key the pin leaves the
+        // table base spilled and the loop slower than unpinned.
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            core::arch::asm!(
-                ".p2align 6",
-                ".nops 48",
-                options(nomem, nostack, preserves_flags)
-            )
-        };
+        if MLS == 5 {
+            unsafe {
+                core::arch::asm!(
+                    ".p2align 6",
+                    ".nops 48",
+                    options(nomem, nostack, preserves_flags)
+                )
+            };
+        }
         let found: Option<MatchFound> = loop {
             // Writeback hash for ip0 (upstream zstd line 272), before the rep
             // probe so the table holds ip0 even when the match is the rep at ip2.
