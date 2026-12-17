@@ -1262,13 +1262,16 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         // SAFETY of every slot access below: `slot0`/`slot1` are
         // `carry_slot` of `hash0`/`hash1`, kept in step with them; a hash comes
         // from hash_ptr ⇒ in-bounds; ip0 ≤ u32::MAX by the entry-point cap.
-        // Start the scan loop on a 64-byte line. Where it fell decided whether
-        // its branches aliased in the predictor (random 10 KiB at L-1: twice the
-        // mispredicts, 2.3% slower than a 64-byte start). Placed before the loop,
-        // the padding runs once per match, not once per position.
+        // Start the scan loop's body on a 64-byte line. The compiler enters the
+        // rotated loop through a 2-byte jump and aligns the body to 16 after it,
+        // so 48 bytes past a line start put the body at the next line.
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            core::arch::asm!(".p2align 6", options(nomem, nostack, preserves_flags))
+            core::arch::asm!(
+                ".p2align 6",
+                ".nops 48",
+                options(nomem, nostack, preserves_flags)
+            )
         };
         let found: Option<MatchFound> = loop {
             // Writeback hash for ip0 (upstream zstd line 272), before the rep
