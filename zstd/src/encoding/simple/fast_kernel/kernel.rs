@@ -1269,17 +1269,15 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         // after it, so the body starts 16 bytes past the label below. The
         // padding is jumped over, never executed.
         #[cfg(target_arch = "x86_64")]
-        if MLS == 5 {
-            unsafe {
-                core::arch::asm!(
-                    "jmp 2f",
-                    ".p2align 12, 0xcc",
-                    ".skip 0x470, 0xcc",
-                    "2:",
-                    options(nomem, nostack, preserves_flags)
-                )
-            };
-        }
+        unsafe {
+            core::arch::asm!(
+                "jmp 2f",
+                ".p2align 12, 0xcc",
+                ".skip 0x470, 0xcc",
+                "2:",
+                options(nomem, nostack, preserves_flags)
+            )
+        };
         let found: Option<MatchFound> = loop {
             // Writeback hash for ip0 (upstream zstd line 272), before the rep
             // probe so the table holds ip0 even when the match is the rep at ip2.
