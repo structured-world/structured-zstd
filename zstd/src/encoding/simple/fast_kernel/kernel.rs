@@ -1190,6 +1190,10 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
         let table = {
             let mut fresh = table;
             // SAFETY: an empty template; it reads and writes no memory.
+            #[expect(
+                clippy::pointers_in_nomem_asm_block,
+                reason = "the template is empty and never dereferences the pointer"
+            )]
             unsafe {
                 core::arch::asm!(
                     "/* {0} */",
