@@ -943,13 +943,11 @@ fn collect_block_sequences<M: Matcher, K: EncodeTier>(
                 builtin_block_sequences::<K>(driver, &mut tail, sequences, sink_codes, &mut hist);
             }
             if scan_codes {
-                if crate::encoding::simple::fast_kernel::kernel::SCAN_CODES_DECODER_REPEATS {
-                    let [rep0, rep1] = driver.fast_repeat_offsets();
-                    hist[0] = rep0;
-                    hist[1] = rep1;
-                } else {
-                    name_repeats(sequences, &mut hist);
-                }
+                // The scan codes as the decoder reads, so its pair is the
+                // decoder's.
+                let [rep0, rep1] = driver.fast_repeat_offsets();
+                hist[0] = rep0;
+                hist[1] = rep1;
             }
             // The unchecked push rests on every built-in sequence covering the
             // frame's sequence floor; checked here, after the search, so the

@@ -35,40 +35,26 @@ fn slot_value<const TAGGED: bool>(pos: usize, hash: u32) -> u32 {
 }
 
 /// The wire offset (RFC 8878 3.1.1.5) of a hashed match at `offset` after
-/// `literal_len` literals, against the decoder's first two repeat offsets
-/// `rep1` and `rep2`, which it advances as the decoder will: repeat 1 when the
-/// offset is the repeat the literal count names (`rep1` after literals, `rep2`
-/// after none), the offset plus 3 otherwise. Upstream codes every hashed match
-/// as the offset plus 3 (`zstd_fast.c`); naming the repeat is the shorter code
-/// (0.002-0.007% of a frame at negative levels) and costs once per match.
+/// The wire offset (RFC 8878 3.1.1.5) of a hashed match at `offset`: the
+/// offset plus 3, rotating the first two repeat offsets `rep1` and `rep2` as
+/// the decoder will. Upstream codes every hashed match so (`zstd_fast.c`),
+/// which keeps the search's pair the decoder's.
 #[inline(always)]
 pub(crate) fn hashed_off_base(
     rep1: &mut usize,
     rep2: &mut usize,
     offset: usize,
-    literal_len: usize,
+    _literal_len: usize,
 ) -> usize {
-    if literal_len != 0 && offset == *rep1 {
-        return 1;
-    }
-    // After no literals repeat 1 names `rep2`, and the decoder swaps the two:
-    // the same rotation as a new offset's.
-    let names_rep2 = literal_len == 0 && offset == *rep2;
     *rep2 = *rep1;
     *rep1 = offset;
-    if names_rep2 { 1 } else { offset + 3 }
+    offset + 3
 }
 
-/// Whether the Fast scans code their sequences against the decoder's repeats
-/// themselves, a pair of their own beside the search's, which saves the block
-/// a recoding pass. On x86 and x86_64 the pair held a register through the
-/// scan loop although the loop never reads it, pushing the table base and the
-/// hash shift to the stack (i686 L-1 10 KiB random 6.5% slower), so there the
-/// scans code against the search's pair, as upstream does, and the block
-/// encoder recodes the block once after it. On aarch64 the registers suffice
-/// and the pass is the dearer of the two (z000033 L-1: 3% more time).
-pub(crate) const SCAN_CODES_DECODER_REPEATS: bool =
-    !cfg!(any(target_arch = "x86", target_arch = "x86_64"));
+/// Whether the Fast scans carry the decoder's repeats beside the search's.
+/// With every hashed match coded as the offset plus 3 the two pairs agree, so
+/// the scans carry the search's alone, as upstream does.
+pub(crate) const SCAN_CODES_DECODER_REPEATS: bool = false;
 
 /// The wire offset of a sequence at `offset` after `literal_len` literals,
 /// `hashed` or a repcode hit: against the decoder's repeats `dec1` and `dec2`
