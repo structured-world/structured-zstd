@@ -1,0 +1,38 @@
+name: exp Fast scan profile on hosted runners
+
+# Experiment: where the Fast scan changes spend time against the release they
+# start from, profiled on the same hosted runner per job (each job draws its
+# own CPU). Lives only on its experiment branch.
+on:
+  push:
+    branches: ['exp/720-prof*']
+
+permissions:
+  contents: read
+
+jobs:
+  prof:
+    name: profile (${{ matrix.draw }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        draw: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install perf
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y linux-tools-common linux-tools-azure
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+      - name: Profile
+        run: sh .github/exp-720/prof.sh e8ed61cc
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: prof-${{ matrix.draw }}
+          path: prof720-out
