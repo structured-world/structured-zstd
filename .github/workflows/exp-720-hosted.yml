@@ -1,0 +1,32 @@
+name: exp Fast scan A/B on hosted runners
+
+# Experiment: the Fast scan changes against the release they start from, on
+# the same hosted runner per job (each job draws its own CPU), rounds
+# interleaved. Lives only on its experiment branch.
+on:
+  push:
+    branches: ['exp/720-hosted*']
+
+permissions:
+  contents: read
+
+jobs:
+  ab:
+    name: A/B (${{ matrix.draw }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        draw: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install i686 target and toolchain
+        run: |
+          rustup target add i686-unknown-linux-gnu
+          sudo apt-get update && sudo apt-get install -y gcc-multilib libc6-dev-i386
+      - name: A/B
+        run: sh .github/exp-720/ab.sh e8ed61cc
