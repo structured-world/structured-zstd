@@ -445,6 +445,7 @@ impl<M: Matcher> CompressionContext<M> {
                 block_scratch: crate::encoding::blocks::CompressedBlockScratch::new(),
                 workspace: crate::encoding::workspace::Workspace::new(),
                 offset_hist: [1, 4, 8],
+                search_coded_offsets: false,
                 strategy_tag: crate::encoding::strategy::StrategyTag::for_compression_level(
                     compression_level,
                 ),

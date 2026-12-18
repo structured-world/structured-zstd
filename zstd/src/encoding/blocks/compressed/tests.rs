@@ -482,6 +482,7 @@ fn estimator_literals_section_mirrors_emit_for_short_inputs() {
                 block_scratch: CompressedBlockScratch::new(),
                 workspace: Workspace::new(),
                 offset_hist: [1, 4, 8],
+                search_coded_offsets: false,
                 strategy_tag: *strat,
                 split_strategy: *strat,
                 pre_split: None,
@@ -501,6 +502,7 @@ fn estimator_literals_section_mirrors_emit_for_short_inputs() {
                 block_scratch: CompressedBlockScratch::new(),
                 workspace: Workspace::new(),
                 offset_hist: [1, 4, 8],
+                search_coded_offsets: false,
                 strategy_tag: *strat,
                 split_strategy: *strat,
                 pre_split: None,
@@ -586,6 +588,7 @@ fn the_preferred_repeat_costs_what_the_emitter_writes() {
                 block_scratch: CompressedBlockScratch::new(),
                 workspace: Workspace::new(),
                 offset_hist: [1, 4, 8],
+                search_coded_offsets: false,
                 strategy_tag: strat,
                 split_strategy: strat,
                 pre_split: None,
@@ -642,6 +645,7 @@ fn a_table_not_worth_its_description_costs_a_raw_section() {
         block_scratch: CompressedBlockScratch::new(),
         workspace: Workspace::new(),
         offset_hist: [1, 4, 8],
+        search_coded_offsets: false,
         strategy_tag: StrategyTag::BtUltra2,
         split_strategy: StrategyTag::BtUltra2,
         pre_split: None,
@@ -729,6 +733,7 @@ fn a_section_refused_from_its_code_lengths_is_one_the_table_leaves_raw() {
                         block_scratch: CompressedBlockScratch::new(),
                         workspace: Workspace::new(),
                         offset_hist: [1, 4, 8],
+                        search_coded_offsets: false,
                         strategy_tag: strategy,
                         split_strategy: strategy,
                         pre_split: None,
@@ -945,6 +950,7 @@ fn a_section_with_flat_ends_costs_what_the_emitter_writes_for_it() {
         block_scratch: CompressedBlockScratch::new(),
         workspace: Workspace::new(),
         offset_hist: [1, 4, 8],
+        search_coded_offsets: false,
         strategy_tag: StrategyTag::Lazy,
         split_strategy: StrategyTag::Lazy,
         pre_split: None,
@@ -1013,6 +1019,7 @@ fn retained_heap_size_counts_the_block_buffers() {
         block_scratch: super::CompressedBlockScratch::new(),
         workspace: Workspace::new(),
         offset_hist: [1, 4, 8],
+        search_coded_offsets: false,
         strategy_tag: StrategyTag::Fast,
         split_strategy: StrategyTag::Fast,
         pre_split: None,
@@ -1072,6 +1079,7 @@ fn discarded_block_keeps_the_entry_tables() {
         block_scratch: super::CompressedBlockScratch::new(),
         workspace: Workspace::new(),
         offset_hist: [1, 4, 8],
+        search_coded_offsets: false,
         strategy_tag: StrategyTag::Fast,
         split_strategy: StrategyTag::Fast,
         pre_split: None,
@@ -1242,6 +1250,7 @@ fn estimator_and_emitter_agree_on_a_block_with_sequences() {
             block_scratch: CompressedBlockScratch::new(),
             workspace: Workspace::new(),
             offset_hist: [1, 4, 8],
+            search_coded_offsets: false,
             strategy_tag: strat,
             split_strategy: strat,
             pre_split: None,
@@ -1308,6 +1317,7 @@ fn raw_partition_fallback_restores_repeat_offset_history() {
         block_scratch: super::CompressedBlockScratch::new(),
         workspace: Workspace::new(),
         offset_hist: [10, 20, 30],
+        search_coded_offsets: false,
         // A post-split strategy, the only kind whose partitions reach this
         // emitter, so the offset is coded here and moves the history (offset 20
         // at litLength 0 is `rep[1]`, which rotates) before the raw fallback
@@ -1957,6 +1967,7 @@ fn every_tier_writes_the_block_the_scalar_tier_writes() {
             block_scratch: CompressedBlockScratch::new(),
             workspace: Workspace::new(),
             offset_hist: [1, 4, 8],
+            search_coded_offsets: false,
             strategy_tag: StrategyTag::Lazy,
             split_strategy: StrategyTag::Lazy,
             pre_split: None,
@@ -2149,7 +2160,7 @@ fn sequence_code_counts_are_exact_in_either_counting_path() {
         let mut ml: SequenceHistogram = [0; SEQUENCE_CODE_SLOTS];
         let mut of: SequenceHistogram = [0; SEQUENCE_CODE_SLOTS];
         let mut hist = [1, 4, 8];
-        let maxima = fill_and_count::<false>(
+        let maxima = fill_and_count::<false, false>(
             &mut sequences,
             &mut hist,
             SequenceCodeCounts {

@@ -774,6 +774,8 @@ pub(crate) fn compress_block_with_post_split<M: Matcher, K: EncodeTier>(
             // collect or encode a block of their own, so nothing is carved.
             workspace: crate::encoding::workspace::Workspace::new(),
             offset_hist: state.offset_hist,
+            // The Fast band never post-splits, so no split block is search-coded.
+            search_coded_offsets: false,
             strategy_tag: state.strategy_tag,
             split_strategy: state.split_strategy,
             pre_split: state.pre_split,
@@ -930,6 +932,7 @@ fn collect_block_sequences<M: Matcher, K: EncodeTier>(
     let code_offsets = uses_fast_offset_codes(state.strategy_tag);
     let block_start_hist = state.offset_hist;
     let mut hist = state.offset_hist;
+    let mut search_coded = false;
     // The built-in matcher searches compiled for the frame's tier; a matcher
     // from outside the crate knows nothing of tiers. The branch folds per
     // matcher type.
@@ -947,8 +950,13 @@ fn collect_block_sequences<M: Matcher, K: EncodeTier>(
                     let [rep0, rep1] = driver.fast_repeat_offsets();
                     hist[0] = rep0;
                     hist[1] = rep1;
-                } else {
+                } else if state.sequence_capture.is_some() {
+                    // The capture reads the block's wire offsets just below.
                     name_repeats(sequences, &mut hist);
+                } else {
+                    // Recoded as the sequences are counted (`fill_and_count`),
+                    // which advances the history from the block's start.
+                    search_coded = true;
                 }
             }
             // The unchecked push rests on every built-in sequence covering the
@@ -973,6 +981,7 @@ fn collect_block_sequences<M: Matcher, K: EncodeTier>(
     if code_offsets {
         state.offset_hist = hist;
     }
+    state.search_coded_offsets = search_coded;
     // Once per block, after the match loop: the loop itself is the same
     // whether or not anyone records it. One delimiter per matched block is
     // one per written block, as `compress_block_encoded` keeps the post-split
@@ -1366,10 +1375,13 @@ fn encode_sequences_section<M: Matcher, K: EncodeTier>(
             ml: &mut ml_counts,
             of: &mut of_counts,
         };
-        let (ll_max, ml_max, of_max) = if uses_fast_offset_codes(state.strategy_tag) {
-            fill_and_count::<true>(raw_sequences, &mut state.offset_hist, counts)
+        let (ll_max, ml_max, of_max) = if state.search_coded_offsets {
+            state.search_coded_offsets = false;
+            fill_and_count::<true, true>(raw_sequences, &mut state.offset_hist, counts)
+        } else if uses_fast_offset_codes(state.strategy_tag) {
+            fill_and_count::<true, false>(raw_sequences, &mut state.offset_hist, counts)
         } else {
-            fill_and_count::<false>(raw_sequences, &mut state.offset_hist, counts)
+            fill_and_count::<false, false>(raw_sequences, &mut state.offset_hist, counts)
         };
         let raw_sequences: &[RawSequence] = raw_sequences;
         let total = raw_sequences.len();
@@ -2362,7 +2374,11 @@ struct SequenceCodeCounts<'a> {
 /// when it does it restores the history, so the partition after it must be
 /// filled from the restored one. Filling here, just before each partition is
 /// encoded, is what keeps that true.
-fn fill_and_count<const OFFSETS_CODED: bool>(
+///
+/// `RECODE` says the codes are the Fast search's own (`search_coded_offsets`):
+/// each is recoded against the decoder's repeats here, as [`name_repeats`]
+/// would in a pass of its own, and the history advances as the decoder's.
+fn fill_and_count<const OFFSETS_CODED: bool, const RECODE: bool>(
     raw_sequences: &mut [RawSequence],
     offset_hist: &mut [u32; 3],
     counts: SequenceCodeCounts<'_>,
@@ -2378,6 +2394,8 @@ fn fill_and_count<const OFFSETS_CODED: bool>(
     // optimiser would not keep the array in registers across that. A local copy
     // written back once is the same three words, moved once.
     let mut hist = *offset_hist;
+    // The search's pair, which a recoded block's codes are read against.
+    let mut search = [hist[0], hist[1]];
     // A long block counts every other sequence into a second set of
     // histograms, summed in at the end: a common code repeats from one
     // sequence to the next, and with one set each increment of its slot waits
@@ -2390,7 +2408,7 @@ fn fill_and_count<const OFFSETS_CODED: bool>(
     const PARALLEL_COUNT_SEQUENCES: usize = 1500;
     if raw_sequences.len() < PARALLEL_COUNT_SEQUENCES {
         for seq in raw_sequences.iter_mut() {
-            let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(seq, &mut hist);
+            let (ll, ml, of) = code_sequence::<OFFSETS_CODED, RECODE>(&mut search, seq, &mut hist);
             // SAFETY: the codes are inside the histograms; see `code_sequence`.
             unsafe {
                 *ll_counts.get_unchecked_mut(ll) += 1;
@@ -2402,14 +2420,16 @@ fn fill_and_count<const OFFSETS_CODED: bool>(
         let mut odd: [SequenceHistogram; 3] = [[0; SEQUENCE_CODE_SLOTS]; 3];
         let (pairs, remainder) = raw_sequences.as_chunks_mut::<2>();
         for pair in pairs.iter_mut() {
-            let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(&mut pair[0], &mut hist);
+            let (ll, ml, of) =
+                code_sequence::<OFFSETS_CODED, RECODE>(&mut search, &mut pair[0], &mut hist);
             // SAFETY: as above.
             unsafe {
                 *ll_counts.get_unchecked_mut(ll) += 1;
                 *ml_counts.get_unchecked_mut(ml) += 1;
                 *of_counts.get_unchecked_mut(of) += 1;
             }
-            let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(&mut pair[1], &mut hist);
+            let (ll, ml, of) =
+                code_sequence::<OFFSETS_CODED, RECODE>(&mut search, &mut pair[1], &mut hist);
             // SAFETY: as above.
             unsafe {
                 *odd[0].get_unchecked_mut(ll) += 1;
@@ -2418,7 +2438,7 @@ fn fill_and_count<const OFFSETS_CODED: bool>(
             }
         }
         for seq in remainder.iter_mut() {
-            let (ll, ml, of) = code_sequence::<OFFSETS_CODED>(seq, &mut hist);
+            let (ll, ml, of) = code_sequence::<OFFSETS_CODED, RECODE>(&mut search, seq, &mut hist);
             // SAFETY: as above.
             unsafe {
                 *ll_counts.get_unchecked_mut(ll) += 1;
@@ -2432,7 +2452,7 @@ fn fill_and_count<const OFFSETS_CODED: bool>(
             of_counts[slot] += odd[2][slot];
         }
     }
-    if !OFFSETS_CODED {
+    if !OFFSETS_CODED || RECODE {
         *offset_hist = hist;
     }
     // A short slice finds its maxima in the codes just written, three compares
@@ -2471,11 +2491,30 @@ fn fill_and_count<const OFFSETS_CODED: bool>(
 /// before deriving a code from its high bit, so a larger code panics there;
 /// the OF code is `ilog2` of a `u32`. Those asserts must stay.
 #[inline(always)]
-fn code_sequence<const OFFSETS_CODED: bool>(
+fn code_sequence<const OFFSETS_CODED: bool, const RECODE: bool>(
+    search: &mut [u32; 2],
     seq: &mut RawSequence,
     hist: &mut [u32; 3],
 ) -> (usize, usize, usize) {
-    let off_base = if OFFSETS_CODED {
+    let off_base = if RECODE {
+        // One step of `name_repeats`: the search's pair names the offset, the
+        // decoder's codes it.
+        let off_base = seq.off_base;
+        debug_assert!(off_base == 1 || off_base > 3, "wire offset {off_base}");
+        let lit0 = seq.ll == 0;
+        let hashed = off_base > 3;
+        let repeat = if lit0 { search[1] } else { search[0] };
+        let offset = if hashed { off_base - 3 } else { repeat };
+        search[1] = if hashed | lit0 { search[0] } else { search[1] };
+        search[0] = offset;
+        let named = if lit0 { hist[1] } else { hist[0] };
+        let stays = !lit0 & (offset == hist[0]);
+        let off_base = core::hint::select_unpredictable(offset == named, 1, offset + 3);
+        hist[1] = if stays { hist[1] } else { hist[0] };
+        hist[0] = offset;
+        seq.off_base = off_base;
+        off_base
+    } else if OFFSETS_CODED {
         seq.off_base
     } else {
         let off_base = encode_offset_with_history(seq.off_base, seq.ll, hist);

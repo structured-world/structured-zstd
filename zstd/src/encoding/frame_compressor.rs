@@ -1717,6 +1717,10 @@ pub(crate) struct CompressState<M: Matcher> {
     /// Offset history for repeat offset encoding: [rep0, rep1, rep2].
     /// Initialized to [1, 4, 8] per RFC 8878 §3.1.2.5.
     pub(crate) offset_hist: [u32; 3],
+    /// The block's sequences carry the Fast search's repeat codes, recoded
+    /// against the decoder's repeats as they are counted (`fill_and_count`),
+    /// which then advances `offset_hist`.
+    pub(crate) search_coded_offsets: bool,
     /// Strategy tag resolved from the current `CompressionLevel` at every
     /// `matcher.reset()` call. Used by the literal-compression gates
     /// (`min_literals_to_compress`, `min_gain`) in
@@ -2746,6 +2750,7 @@ impl<R: Read, W: Write, M: Matcher, D: DictionaryHold> FrameCompressor<R, W, M, 
                 block_scratch: crate::encoding::blocks::CompressedBlockScratch::new(),
                 workspace: crate::encoding::workspace::Workspace::new(),
                 offset_hist: [1, 4, 8],
+                search_coded_offsets: false,
                 strategy_tag: crate::encoding::strategy::StrategyTag::for_compression_level(
                     compression_level,
                 ),
