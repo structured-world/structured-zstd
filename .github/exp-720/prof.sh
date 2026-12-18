@@ -13,8 +13,8 @@ echo "cpu $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)"
 echo "nproc $(nproc) load $(cut -d' ' -f1-3 /proc/loadavg) kernel $(uname -r)"
 export RAW_SKIP=0
 echo "RAW_SKIP=$RAW_SKIP"
-PERF=$(ls /usr/lib/linux-tools/*/perf | head -n 1)
-echo "perf $PERF"
+PERF=perf
+echo "perf $("$PERF" --version)"
 T=$PWD/../prof720
 O=$PWD/prof720-out
 mkdir -p "$T/s" "$O"
