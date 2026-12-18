@@ -1181,13 +1181,13 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
     // slot, the rest the tag.
     let hlog = hlog + tag_shift::<TAGGED>();
     'restart: while ip0 < ilimit {
-        // On x86_64 the four-byte key scan otherwise keeps the table base in a
-        // stack slot from the function's entry and reloads it twice per
+        // On x86_64 the scan otherwise keeps the table base in a stack slot
+        // from the function's entry and reloads it two or three times per
         // iteration, the allocator's choice over the whole function. An empty
         // asm defines it again at every restart, so the scan holds a value
         // whose life starts here and fits a register.
         #[cfg(target_arch = "x86_64")]
-        let table = if MLS == 4 {
+        let table = {
             let mut fresh = table;
             // SAFETY: an empty template; it reads and writes no memory.
             unsafe {
@@ -1198,8 +1198,6 @@ fn fast_scan<const MLS: u32, const USE_CMOV: bool, const TAGGED: bool, W: ScanWi
                 )
             };
             fresh
-        } else {
-            table
         };
         // _start: setup. ip0 already positioned; derive ip1/ip2/ip3
         // from current step. If even ip3 is past ilimit, the loop
