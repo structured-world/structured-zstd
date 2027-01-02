@@ -470,15 +470,10 @@ rather than maintain divergent copies. -->
 
 structured-zstd is an independent project by [Dmitry Prudnikov](https://github.com/polaz), developed for the [CoordiNode](https://github.com/structured-world/coordinode) database engine and its per-label dictionary workloads. It started from the code base of [ruzstd](https://github.com/KillingSpark/zstd-rs) by Moritz Borcherding; that code is used under the MIT License, whose notice is kept in [NOTICE](https://github.com/structured-world/structured-zstd/blob/main/NOTICE).
 
-## Support the project
+## Funding
 
-<div align="center">
-
-![USDT TRC-20 Donation QR Code](https://raw.githubusercontent.com/structured-world/structured-zstd/main/assets/usdt-qr.svg)
-
-USDT (TRC-20): `TFDsezHa1cBkoeZT5q2T49Wp66K8t2DmdA`
-
-</div>
+[Donate to Structured World](https://sw.foundation/donate?repo=structured-world%2Fstructured-zstd)
+to support open source development.
 
 ## License
 
