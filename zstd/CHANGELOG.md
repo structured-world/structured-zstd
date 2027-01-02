@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1](https://github.com/structured-world/structured-zstd/compare/v0.5.0...v0.5.1) - 2027-01-02
+
+### Documentation
+
+- replace wallet links with foundation funding ([#730](https://github.com/structured-world/structured-zstd/pull/730))
+
 ## [0.5.0](https://github.com/structured-world/structured-zstd/compare/v0.4.4...v0.5.0) - 2026-12-13
 
 ### Added
